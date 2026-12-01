@@ -1,4 +1,4 @@
-name: Build & Release ostabex Binaries
+name: ostabex build
 
 on:
   push:
@@ -13,6 +13,8 @@ on:
         type: choice
         options:
           - all
+          - macos-both
+          - macos-arm64
           - macos-x86_64
           - linux-x86_64
           - windows-x86_64
@@ -43,7 +45,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin_name: ostabex.exe
             asset_name: ostabex-windows-x86_64.exe
-          - os: macos-13 # Explicitly targets the Intel x86_64 runner
+          - os: macos-latest
+            os_name: macos-arm64
+            target: aarch64-apple-darwin
+            bin_name: ostabex
+            asset_name: ostabex-macos-arm64
+          - os: macos-latest # Cross-compiles Intel x86_64 on the fast Apple Silicon runner pool
             os_name: macos-x86_64
             target: x86_64-apple-darwin
             bin_name: ostabex
@@ -62,8 +69,14 @@ jobs:
               bin_name: ostabex.exe
               asset_name: ostabex-windows-x86_64.exe
           - cfg:
-              os: macos-13
-              os_name: ${{ (github.event_name == 'workflow_dispatch' && inputs.target_os != 'all' && inputs.target_os != 'macos-x86_64') && 'macos-x86_64' || 'keep' }}
+              os: macos-latest
+              os_name: ${{ (github.event_name == 'workflow_dispatch' && inputs.target_os != 'all' && inputs.target_os != 'macos-both' && inputs.target_os != 'macos-arm64') && 'macos-arm64' || 'keep' }}
+              target: aarch64-apple-darwin
+              bin_name: ostabex
+              asset_name: ostabex-macos-arm64
+          - cfg:
+              os: macos-latest
+              os_name: ${{ (github.event_name == 'workflow_dispatch' && inputs.target_os != 'all' && inputs.target_os != 'macos-both' && inputs.target_os != 'macos-x86_64') && 'macos-x86_64' || 'keep' }}
               target: x86_64-apple-darwin
               bin_name: ostabex
               asset_name: ostabex-macos-x86_64
