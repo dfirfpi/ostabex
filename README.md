@@ -1,6 +1,6 @@
-[![Build & Release ostabex Binaries](https://github.com/dfirfpi/ostabex/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/dfirfpi/ostabex/actions/workflows/release.yml)
+[![ostabex Binaries](https://github.com/dfirfpi/ostabex/actions/workflows/release.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/release.yml)
 
-# 🔎 ostabex — Open Source TAbular EXplorer
+# ostabex — Open Source TAbular EXplorer
 
 **`ostabex`** (**O**pen **S**ource **TAB**ular **EX**plorer) is a high-performance, native Linux and Windows desktop DFIR timeline explorer for **CSV, TSV, and JSONL (`.jsonl` / `.ndjson`)** files.
 
