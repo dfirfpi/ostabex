@@ -1,0 +1,30 @@
+# Rust / Cargo build artifacts
+/target/
+/dist/
+/release_assets/
+**/*.rs.bk
+*.pdb
+
+# ostabex local investigation & layout files
+*.ostabex_tags
+*.tle_tags
+.ostabex_views.cfg
+.tle_rs_views.cfg
+
+# Forensic test timelines
+*.csv
+*.tsv
+*.jsonl
+*.ndjson
+*.evtx
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Local project notes & prompts
+/PROMPT
+/TODO
