@@ -1,4 +1,7 @@
-[![ostabex Binaries](https://github.com/dfirfpi/ostabex/actions/workflows/release.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/release.yml)
+[![Linux x86_64](https://github.com/dfirfpi/ostabex/actions/workflows/build-linux.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-linux.yml)
+[![Windows x86_64](https://github.com/dfirfpi/ostabex/actions/workflows/build-windows.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-windows.yml)
+[![macOS x86_64](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-x86_64.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-x86_64.yml)
+[![macOS ARM64](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-arm64.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-arm64.yml)
 
 # ostabex — Open Source TAbular EXplorer
 
