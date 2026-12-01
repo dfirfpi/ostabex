@@ -5,6 +5,22 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      target_os:
+        description: 'Target OS to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos-x86_64
+          - linux-x86_64
+          - windows-x86_64
+      release_tag:
+        description: 'Optional tag to attach binary to (e.g. v1.1.0)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -12,6 +28,7 @@ permissions:
 jobs:
   build-and-release:
     name: Build (${{ matrix.os_name }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target_os == 'all' || inputs.target_os == matrix.os_name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,12 +44,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin_name: ostabex.exe
             asset_name: ostabex-windows-x86_64.exe
-          - os: macos-latest
-            os_name: macos-arm64
-            target: aarch64-apple-darwin
-            bin_name: ostabex
-            asset_name: ostabex-macos-arm64
-          - os: macos-latest
+          - os: macos-13 # Explicitly targets the Intel x86_64 runner
             os_name: macos-x86_64
             target: x86_64-apple-darwin
             bin_name: ostabex
@@ -78,8 +90,9 @@ jobs:
           cargo audit bin release_assets/${{ matrix.asset_name }}
 
       - name: Upload Binaries to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           files: release_assets/${{ matrix.asset_name }}
           generate_release_notes: true
