@@ -22,7 +22,7 @@ Built in 100% safe **Rust** using **`eframe` / `egui`** (OpenGL on Linux, Direct
 
 ---
 
-##  Building (`Makefile`)
+## Building (`Makefile`)
 
 | Command | Description |
 |---|---|
