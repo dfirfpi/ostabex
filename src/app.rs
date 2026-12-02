@@ -862,7 +862,7 @@ impl TimelineApp {
         let v = self.view();
 
         for (col_name, cf) in &v.column_filters {
-            let str_col = col(col_name).cast(DataType::String);
+            let str_col = col(col_name).cast(DataType::String).fill_null(lit(""));
             let q = cf.query.trim();
             if !q.is_empty() {
                 let expr = match cf.op {
@@ -1090,7 +1090,7 @@ impl TimelineApp {
         };
 
         if let Ok(gdf) = base_lf
-            .group_by([col(col_name).cast(DataType::String)])
+            .group_by([col(col_name).cast(DataType::String).fill_null(lit(""))])
             .agg([len().alias("Count")])
             .sort(
                 ["Count"],
@@ -2323,19 +2323,26 @@ impl TimelineApp {
             }
 
             if ui.button(format!("Filter '{}' == Value", col_name)).clicked() {
-                actions.context_filter =
-                    Some((col_name.to_string(), FilterOp::Equals, raw_val.to_string()));
+                if raw_val.is_empty() {
+                    actions.context_filter =
+                        Some((col_name.to_string(), FilterOp::Regex, "^$".to_string()));
+                } else {
+                    actions.context_filter =
+                        Some((col_name.to_string(), FilterOp::Equals, raw_val.to_string()));
+                }
                 ui.close_menu();
             }
             if ui
                 .button(format!("Exclude '{}' !~ Value", col_name))
                 .clicked()
             {
-                actions.context_filter = Some((
-                    col_name.to_string(),
-                    FilterOp::NotContains,
-                    escape_regex_literal(raw_val),
-                ));
+                let pat = if raw_val.is_empty() {
+                    "^$".to_string()
+                } else {
+                    escape_regex_literal(raw_val)
+                };
+                actions.context_filter =
+                    Some((col_name.to_string(), FilterOp::NotContains, pat));
                 ui.close_menu();
             }
             if ui.button("Global Search This Value").clicked() {
@@ -2625,7 +2632,11 @@ impl TimelineApp {
                             for (c_idx, c_name) in g_cols.iter().enumerate() {
                                 row.col(|ui| {
                                     if let Some(raw_cow) = get_cell_cow(&series[c_idx], r_idx) {
-                                        let disp_txt = formatter::shape_bidi_and_rtlo(&raw_cow);
+                                        let disp_txt = if raw_cow.is_empty() {
+                                            "(Empty / Blank)".to_string()
+                                        } else {
+                                            formatter::shape_bidi_and_rtlo(&raw_cow)
+                                        };
                                         if c_name != "Count" {
                                             if ui.link(&disp_txt).clicked() {
                                                 let entry = self
@@ -2633,8 +2644,13 @@ impl TimelineApp {
                                                     .column_filters
                                                     .entry(c_name.clone())
                                                     .or_default();
-                                                entry.op = FilterOp::Equals;
-                                                entry.query = raw_cow.into_owned();
+                                                if raw_cow.is_empty() {
+                                                    entry.op = FilterOp::Regex;
+                                                    entry.query = "^$".to_string();
+                                                } else {
+                                                    entry.op = FilterOp::Equals;
+                                                    entry.query = raw_cow.into_owned();
+                                                }
                                                 actions.trigger_recompute = true;
                                             }
                                         } else {

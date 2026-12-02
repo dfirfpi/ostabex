@@ -1,8 +1,3 @@
-[![Linux x86_64](https://github.com/dfirfpi/ostabex/actions/workflows/build-linux.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-linux.yml)
-[![Windows x86_64](https://github.com/dfirfpi/ostabex/actions/workflows/build-windows.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-windows.yml)
-[![macOS x86_64](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-x86_64.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-x86_64.yml)
-[![macOS ARM64](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-arm64.yml/badge.svg)](https://github.com/dfirfpi/ostabex/actions/workflows/build-macos-arm64.yml)
-
 # ostabex — Open Source TAbular EXplorer
 
 **`ostabex`** (**O**pen **S**ource **TAB**ular **EX**plorer) is a high-performance, native Linux and Windows desktop DFIR timeline explorer for **CSV, TSV, and JSONL (`.jsonl` / `.ndjson`)** files.
