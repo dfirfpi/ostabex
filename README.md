@@ -6,6 +6,12 @@ Built in 100% safe **Rust** using **`eframe` / `egui`** (OpenGL on Linux, Direct
 
 ---
 
+## Foreword
+
+I rely on Eric Zimmerman's excellent Timeline Explorer (TLE) every day, but because it is built on WinForms and DevExpress, it only runs on Windows. Since I frequently work on non-Windows systems as well, I wanted a fast, lightweight native alternative that brings TLE's core workflow across platforms. What started as a quick vibe-coding experiment turned out promising enough to develop into a working tool. Although I have already used it successfully, please still consider it a proof of concept (PoC).
+
+---
+
 ## Key Features
 
 | Category | Feature | Description |

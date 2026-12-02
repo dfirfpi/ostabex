@@ -26,10 +26,10 @@ pub fn detect_schema(cols: &[String], is_jsonl: bool) -> String {
 /// Parses a single JSONL line into top-level `(key, value)` string pairs without external JSON crates.
 pub fn parse_flat_json_object_line(line: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    let inner = line
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or(line);
+    let trimmed = line.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return pairs;
+    };
 
     let mut chars = inner.char_indices().peekable();
 

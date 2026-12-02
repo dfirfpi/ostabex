@@ -64,6 +64,7 @@ pub struct TimelineApp {
     pub app_logs: VecDeque<String>,
     pub show_logs: bool,
     pub log_seq: usize,
+    pub logged_pretty_errors: HashSet<(u32, String)>,
 
     // Multi-View State (View1, View2, View3)
     pub active_view: usize,
@@ -109,6 +110,7 @@ impl Default for TimelineApp {
             app_logs: VecDeque::new(),
             show_logs: false,
             log_seq: 0,
+            logged_pretty_errors: HashSet::new(),
             active_view: 0,
             views: [
                 ViewSlot::default(),
@@ -768,6 +770,7 @@ impl TimelineApp {
                 self.tag_write_warned = false;
                 self.tag_write_error_modal = None;
                 self.file_open_error_modal = None;
+                self.logged_pretty_errors.clear();
                 self.pending_debounce_until = None;
                 persistence::register_os_recent_file(&path);
 
@@ -2397,6 +2400,7 @@ impl TimelineApp {
 
         let mut prepared_fields = Vec::with_capacity(self.all_columns.len());
         let mut row_pretty_error: Option<String> = None;
+        let mut new_pretty_log_entries: Vec<(String, String)> = Vec::new();
 
         for col_name in &self.all_columns {
             let Some(col_series) = df.column(col_name).ok() else {
@@ -2417,7 +2421,13 @@ impl TimelineApp {
                         pretty_failed = true;
                         if row_pretty_error.is_none() {
                             row_pretty_error =
-                                Some(format!("Column '{}': {}", col_name, err_reason));
+                                Some(format!("Column '{}': {}", col_name, err_reason.clone()));
+                        }
+                        if !self
+                            .logged_pretty_errors
+                            .contains(&(row_id, col_name.clone()))
+                        {
+                            new_pretty_log_entries.push((col_name.clone(), err_reason));
                         }
                         // Revert back to raw string on exception/error!
                         raw_clean.clone()
@@ -2441,6 +2451,18 @@ impl TimelineApp {
                 is_hidden_in_grid,
                 pretty_failed,
             });
+        }
+
+        for (col_name, err_reason) in new_pretty_log_entries {
+            if self.logged_pretty_errors.insert((row_id, col_name.clone())) {
+                self.log_warn(format!(
+                    "Pretty-print failed on Row #{} (ID {}), column '{}': {} (reverted to raw)",
+                    row_idx + 1,
+                    row_id,
+                    col_name,
+                    err_reason
+                ));
+            }
         }
 
         egui::SidePanel::right("row_inspector")

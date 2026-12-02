@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.2] - 2026-12-02
+
+- Added automatic detection and support for pipe ("|") and semicolon (";") CSV delimiters in addition to comma (",") and tab ("\t").
+- Extended pre-flight file validation to fall back from 16 KB up to 1 MB for long initial lines (such as large nested JSONL records), logging explicitly whether validation failed due to invalid file format or reaching the 1 MB first-line limit.
+- Added deduplicated warning log entries in Logs (N) with row, column, and short reason whenever Row Inspector pretty-printing fails and reverts to raw text.
+
 ## [1.1.1] - 2026-12-02
 
 - Global regex search now also matches comments on tagged rows.
