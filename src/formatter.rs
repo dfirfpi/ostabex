@@ -1,7 +1,8 @@
-use crate::types::get_cell_cow;
+use crate::types::{get_cell_cow, TsDateOrder};
 use eframe::egui::{text::LayoutJob, Color32, FontId, TextFormat};
 use polars_core::prelude::DataFrame;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as FmtWrite;
 
 /// Identifies the forensic tool profile (MFTECmd, EvtxECmd, Hayabusa, PECmd, Plaso, JSONL, or Generic CSV).
 pub fn detect_schema(cols: &[String], is_jsonl: bool) -> String {
@@ -308,10 +309,12 @@ fn shape_arabic_chars(chars: &[char]) -> Vec<char> {
     out
 }
 
-/// Samples up to 30 rows to detect columns containing ISO/forensic timestamps (`[TS]`).
-pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashSet<String> {
-    let mut ts_cols = HashSet::new();
-    let sample_limit = df.height().min(30);
+/// Samples rows to detect `[TS]` columns (ISO, `DD/MM/YYYY, HH:MM:SS.SSS`, `MM/DD/YYYY`, `DD.MM.YYYY`, and Unix epochs)
+/// and disambiguates `DD/MM/YYYY` vs `MM/DD/YYYY` across up to 2,000 stride-sampled rows.
+pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashMap<String, TsDateOrder> {
+    let mut ts_cols = HashMap::new();
+    let total_height = df.height();
+    let sample_limit = total_height.min(30);
     if sample_limit == 0 {
         return ts_cols;
     }
@@ -335,6 +338,7 @@ pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashSet<Stri
         };
         let mut non_empty = 0usize;
         let mut valid_ts = 0usize;
+        let mut saw_year_last = false;
 
         for i in 0..sample_limit {
             if let Some(val_cow) = get_cell_cow(series, i) {
@@ -346,8 +350,14 @@ pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashSet<Stri
                     continue;
                 }
                 non_empty += 1;
-                if is_parseable_timestamp(clean) || parse_epoch_timestamp(clean, name_hint).is_some()
+                if let Some(parsed) = parse_flexible_datetime(clean, true)
+                    .or_else(|| parse_flexible_datetime(clean, false))
                 {
+                    valid_ts += 1;
+                    if parsed.is_year_last {
+                        saw_year_last = true;
+                    }
+                } else if parse_epoch_timestamp(clean, name_hint).is_some() {
                     valid_ts += 1;
                 }
             }
@@ -356,18 +366,66 @@ pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashSet<Stri
         if non_empty > 0 {
             let ratio = (valid_ts * 100) / non_empty;
             if ratio >= 80 || (name_hint && ratio >= 60) {
-                ts_cols.insert(col_name.clone());
+                let order = if !saw_year_last {
+                    TsDateOrder::YearFirstOrEpoch
+                } else {
+                    infer_year_last_date_order(series, total_height)
+                };
+                ts_cols.insert(col_name.clone(), order);
             }
         }
     }
     ts_cols
 }
 
+/// Stride-scans up to 2,000 rows across `series` to disambiguate `DD/MM/YYYY` vs `MM/DD/YYYY`.
+fn infer_year_last_date_order(
+    series: &polars_core::prelude::Column,
+    total_height: usize,
+) -> TsDateOrder {
+    let step = (total_height / 2000).max(1);
+    let mut dmy_evidence = 0usize;
+    let mut mdy_evidence = 0usize;
+    let mut ampm_evidence = 0usize;
+
+    let mut idx = 0usize;
+    while idx < total_height {
+        if let Some(val_cow) = get_cell_cow(series, idx) {
+            let clean = val_cow.trim();
+            if let Some(p) = parse_flexible_datetime(clean, true)
+                .or_else(|| parse_flexible_datetime(clean, false))
+            {
+                if p.is_year_last {
+                    if p.first_num > 12 && p.second_num <= 12 {
+                        dmy_evidence += 1;
+                    } else if p.second_num > 12 && p.first_num <= 12 {
+                        mdy_evidence += 1;
+                    }
+                    if p.had_ampm {
+                        ampm_evidence += 1;
+                    }
+                }
+            }
+        }
+        idx += step;
+    }
+
+    if dmy_evidence > mdy_evidence {
+        TsDateOrder::DayFirst
+    } else if mdy_evidence > dmy_evidence {
+        TsDateOrder::MonthFirst
+    } else if ampm_evidence > 0 {
+        TsDateOrder::MonthFirst
+    } else {
+        TsDateOrder::DayFirst
+    }
+}
+
 /// Samples up to 30 rows to detect numeric columns (`[#]`) for on-the-fly numerical sorting.
 pub fn detect_numeric_columns(
     df: &DataFrame,
     cols: &[String],
-    ts_cols: &HashSet<String>,
+    ts_cols: &HashMap<String, TsDateOrder>,
 ) -> HashSet<String> {
     let mut num_cols = HashSet::new();
     let sample_limit = df.height().min(30);
@@ -376,7 +434,7 @@ pub fn detect_numeric_columns(
     }
 
     for col_name in cols {
-        if ts_cols.contains(col_name) {
+        if ts_cols.contains_key(col_name) {
             continue;
         }
         let Ok(series) = df.column(col_name) else {
@@ -415,25 +473,246 @@ pub fn detect_numeric_columns(
     num_cols
 }
 
-/// Checks if a string starts with a `YYYY-MM-DD HH:MM:SS` (or `/` / `T` variant) timestamp prefix.
-pub fn is_parseable_timestamp(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 19 {
-        return false;
-    }
-    let y_ok = b[0..4].iter().all(|c| c.is_ascii_digit());
-    let sep1_ok = b[4] == b'-' || b[4] == b'/';
-    let m_ok = b[5..7].iter().all(|c| c.is_ascii_digit());
-    let sep2_ok = b[7] == b'-' || b[7] == b'/';
-    let d_ok = b[8..10].iter().all(|c| c.is_ascii_digit());
-    let mid_ok = b[10] == b' ' || b[10] == b'T' || b[10] == b't';
-    let h_ok = b[11..13].iter().all(|c| c.is_ascii_digit());
-    let c1_ok = b[13] == b':';
-    let min_ok = b[14..16].iter().all(|c| c.is_ascii_digit());
-    let c2_ok = b[16] == b':';
-    let sec_ok = b[17..19].iter().all(|c| c.is_ascii_digit());
+struct ParsedDateTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+    ms_digits: [u8; 3],
+    has_explicit_ms: bool,
+    tz_offset_secs: Option<i64>,
+    is_year_last: bool,
+    first_num: u32,
+    second_num: u32,
+    had_ampm: bool,
+}
 
-    y_ok && sep1_ok && m_ok && sep2_ok && d_ok && mid_ok && h_ok && c1_ok && min_ok && c2_ok && sec_ok
+#[inline]
+fn max_days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn read_uint_digits(bytes: &[u8], pos: &mut usize, max_digits: usize) -> Option<(u32, usize)> {
+    let start = *pos;
+    let mut val = 0u32;
+    let limit = bytes.len().min(start + max_digits);
+    while *pos < limit && bytes[*pos].is_ascii_digit() {
+        val = val * 10 + (bytes[*pos] - b'0') as u32;
+        *pos += 1;
+    }
+    let len = *pos - start;
+    if len == 0 || (*pos < bytes.len() && bytes[*pos].is_ascii_digit()) {
+        return None;
+    }
+    Some((val, len))
+}
+
+/// Parses ISO (`YYYY-MM-DD[T/, ]HH:MM:SS`) and locale (`DD/MM/YYYY, HH:MM:SS.SSS`, `MM/DD/YYYY HH:MM:SS PM`,
+/// `DD.MM.YYYY HH:MM:SS`) timestamps without heap allocations.
+fn parse_flexible_datetime(s: &str, prefer_day_first: bool) -> Option<ParsedDateTime> {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 14 || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+
+    let mut pos = 0usize;
+    let (p1, p1_len) = read_uint_digits(bytes, &mut pos, 4)?;
+    if pos >= bytes.len() {
+        return None;
+    }
+    let sep = bytes[pos];
+    if sep != b'-' && sep != b'/' && sep != b'.' {
+        return None;
+    }
+    pos += 1;
+
+    let (p2, p2_len) = read_uint_digits(bytes, &mut pos, 2)?;
+    if pos >= bytes.len() || bytes[pos] != sep {
+        return None;
+    }
+    pos += 1;
+
+    let (p3, p3_len) = read_uint_digits(bytes, &mut pos, 4)?;
+    if pos >= bytes.len() {
+        return None;
+    }
+
+    let (year, month, day, is_year_last) =
+        if p1_len == 4 && (1..=2).contains(&p2_len) && (1..=2).contains(&p3_len) {
+            (p1 as i64, p2 as i64, p3 as i64, false)
+        } else if p3_len == 4 && (1..=2).contains(&p1_len) && (1..=2).contains(&p2_len) {
+            let (m, d) = if p1 > 12 && p2 <= 12 {
+                (p2 as i64, p1 as i64)
+            } else if p2 > 12 && p1 <= 12 {
+                (p1 as i64, p2 as i64)
+            } else if prefer_day_first {
+                (p2 as i64, p1 as i64)
+            } else {
+                (p1 as i64, p2 as i64)
+            };
+            (p3 as i64, m, d, true)
+        } else {
+            return None;
+        };
+
+    if !(1970..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > max_days_in_month(year, month)
+    {
+        return None;
+    }
+
+    // Consume date-time separator: 'T'/'t' OR optional ',' followed by >= 1 space
+    if bytes[pos] == b'T' || bytes[pos] == b't' {
+        pos += 1;
+        while pos < bytes.len() && bytes[pos] == b' ' {
+            pos += 1;
+        }
+    } else {
+        if bytes[pos] == b',' {
+            pos += 1;
+        }
+        let space_start = pos;
+        while pos < bytes.len() && bytes[pos] == b' ' {
+            pos += 1;
+        }
+        if pos == space_start {
+            return None;
+        }
+    }
+
+    let (raw_hour, h_len) = read_uint_digits(bytes, &mut pos, 2)?;
+    if !(1..=2).contains(&h_len) || pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    pos += 1;
+
+    let (min_u, min_len) = read_uint_digits(bytes, &mut pos, 2)?;
+    if min_len != 2 || min_u > 59 || pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    pos += 1;
+
+    let (sec_u, sec_len) = read_uint_digits(bytes, &mut pos, 2)?;
+    if sec_len != 2 || sec_u > 60 {
+        return None;
+    }
+
+    // Optional fractional seconds (.SSS or ,SSS)
+    let mut ms_digits = [b'0'; 3];
+    let mut has_explicit_ms = false;
+    if pos < bytes.len() && (bytes[pos] == b'.' || bytes[pos] == b',') {
+        let frac_sep_pos = pos;
+        pos += 1;
+        let mut d_idx = 0usize;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            has_explicit_ms = true;
+            if d_idx < 3 {
+                ms_digits[d_idx] = bytes[pos];
+                d_idx += 1;
+            }
+            pos += 1;
+        }
+        if !has_explicit_ms {
+            pos = frac_sep_pos;
+        }
+    }
+
+    let mut tail = trimmed[pos..].trim();
+    let mut hour = raw_hour as i64;
+    let mut had_ampm = false;
+
+    // Optional 12-hour AM / PM indicator
+    let tail_bytes = tail.as_bytes();
+    if tail_bytes.len() >= 2 {
+        let pfx2 = [
+            tail_bytes[0].to_ascii_uppercase(),
+            tail_bytes[1].to_ascii_uppercase(),
+        ];
+        if (pfx2 == *b"AM" || pfx2 == *b"PM")
+            && (tail_bytes.len() == 2 || !tail_bytes[2].is_ascii_alphabetic())
+        {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            had_ampm = true;
+            if pfx2 == *b"AM" {
+                if hour == 12 {
+                    hour = 0;
+                }
+            } else if hour < 12 {
+                hour += 12;
+            }
+            tail = tail[2..].trim();
+        }
+    }
+
+    if !had_ampm && hour > 23 {
+        return None;
+    }
+
+    let tz_offset_secs = if tail.is_empty() {
+        None
+    } else {
+        Some(parse_tz_offset_seconds(tail)?)
+    };
+
+    Some(ParsedDateTime {
+        year,
+        month,
+        day,
+        hour,
+        min: min_u as i64,
+        sec: sec_u as i64,
+        ms_digits,
+        has_explicit_ms,
+        tz_offset_secs,
+        is_year_last,
+        first_num: p1,
+        second_num: p2,
+        had_ampm,
+    })
+}
+
+impl ParsedDateTime {
+    #[inline]
+    fn to_utc_components(&self) -> (i64, i64, i64, i64, i64, i64) {
+        match self.tz_offset_secs {
+            Some(offset) if offset != 0 => {
+                let days = civil_to_days(self.year, self.month, self.day);
+                let total_secs =
+                    days * 86_400 + self.hour * 3_600 + self.min * 60 + self.sec - offset;
+                let utc_days = total_secs.div_euclid(86_400);
+                let rem_secs = total_secs.rem_euclid(86_400);
+                let (uy, um, ud) = days_to_civil(utc_days);
+                let uh = rem_secs / 3_600;
+                let umin = (rem_secs % 3_600) / 60;
+                let usec = rem_secs % 60;
+                (uy, um, ud, uh, umin, usec)
+            }
+            _ => (
+                self.year, self.month, self.day, self.hour, self.min, self.sec,
+            ),
+        }
+    }
+}
+
+/// Checks if a string is a valid ISO or locale (`DD/MM/YYYY`, `MM/DD/YYYY`) timestamp.
+pub fn is_parseable_timestamp(s: &str) -> bool {
+    parse_flexible_datetime(s, true).is_some() || parse_flexible_datetime(s, false).is_some()
 }
 
 /// Fast-path check returning true if `s` is already formatted as canonical `YYYY-MM-DD HH:MM:SS(.SSS)`.
@@ -474,7 +753,7 @@ pub fn is_already_canonical_ts(s: &str, show_ms: bool) -> bool {
 /// Parses a Unix epoch timestamp (seconds with fractional milliseconds like `1788800000.123`,
 /// 10-digit seconds, 13-digit milliseconds, 16-digit microseconds, or 19-digit nanoseconds)
 /// in the forensic range `[2000-01-01 .. 2100-01-01]` (`946684800 ..= 4102444800`).
-pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64, String)> {
+pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64, [u8; 3])> {
     const MIN_EPOCH_SEC: i64 = 946_684_800; // 2000-01-01 00:00:00 UTC
     const MAX_EPOCH_SEC: i64 = 4_102_444_800; // 2100-01-01 00:00:00 UTC
 
@@ -488,12 +767,9 @@ pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64,
         {
             let secs = sec_part.parse::<i64>().ok()?;
             if (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&secs) {
-                let mut ms = String::with_capacity(3);
-                for b in frac_part.bytes().take(3) {
-                    ms.push(b as char);
-                }
-                while ms.len() < 3 {
-                    ms.push('0');
+                let mut ms = [b'0'; 3];
+                for (i, b) in frac_part.bytes().take(3).enumerate() {
+                    ms[i] = b;
                 }
                 return Some((secs, ms));
             }
@@ -505,11 +781,20 @@ pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64,
         return None;
     }
 
+    let ms_from_rem = |rem: i64| -> [u8; 3] {
+        let r = rem.unsigned_abs() as u32;
+        [
+            b'0' + ((r / 100) % 10) as u8,
+            b'0' + ((r / 10) % 10) as u8,
+            b'0' + (r % 10) as u8,
+        ]
+    };
+
     match trimmed.len() {
         9..=10 => {
             let secs = trimmed.parse::<i64>().ok()?;
             if (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&secs) {
-                Some((secs, "000".to_string()))
+                Some((secs, *b"000"))
             } else {
                 None
             }
@@ -517,9 +802,9 @@ pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64,
         12..=13 => {
             let total_ms = trimmed.parse::<i64>().ok()?;
             let secs = total_ms / 1_000;
-            let rem_ms = (total_ms % 1_000).abs();
+            let rem_ms = total_ms % 1_000;
             if (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&secs) {
-                Some((secs, format!("{:03}", rem_ms)))
+                Some((secs, ms_from_rem(rem_ms)))
             } else {
                 None
             }
@@ -527,9 +812,9 @@ pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64,
         15..=16 => {
             let total_us = trimmed.parse::<i64>().ok()?;
             let secs = total_us / 1_000_000;
-            let rem_ms = ((total_us / 1_000) % 1_000).abs();
+            let rem_ms = (total_us / 1_000) % 1_000;
             if (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&secs) {
-                Some((secs, format!("{:03}", rem_ms)))
+                Some((secs, ms_from_rem(rem_ms)))
             } else {
                 None
             }
@@ -537,9 +822,9 @@ pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64,
         18..=19 => {
             let total_ns = trimmed.parse::<i128>().ok()?;
             let secs = (total_ns / 1_000_000_000) as i64;
-            let rem_ms = ((total_ns / 1_000_000) % 1_000).abs();
+            let rem_ms = ((total_ns / 1_000_000) % 1_000) as i64;
             if (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&secs) {
-                Some((secs, format!("{:03}", rem_ms)))
+                Some((secs, ms_from_rem(rem_ms)))
             } else {
                 None
             }
@@ -548,105 +833,140 @@ pub fn parse_epoch_timestamp(s: &str, allow_integer_epoch: bool) -> Option<(i64,
     }
 }
 
-/// Normalizes a timestamp string to UTC `YYYY-MM-DD HH:MM:SS` (plus optional `.ms`), converting explicit offsets or Unix epochs.
-pub fn normalize_timestamp_cell(raw: &str, show_ms: bool) -> String {
+/// Normalizes a timestamp string to UTC `YYYY-MM-DD HH:MM:SS` (plus optional `.ms`) using `prefer_day_first` for ambiguous year-last dates.
+pub fn normalize_timestamp_with_order(raw: &str, show_ms: bool, prefer_day_first: bool) -> String {
     let s = raw.trim();
     if is_already_canonical_ts(s, show_ms) {
         return s.to_string();
     }
-    if !is_parseable_timestamp(s) {
-        if let Some((utc_secs, ms_digits)) = parse_epoch_timestamp(s, true) {
-            let utc_days = utc_secs.div_euclid(86_400);
-            let rem_secs = utc_secs.rem_euclid(86_400);
-            let (uy, um, ud) = days_to_civil(utc_days);
-            let uh = rem_secs / 3_600;
-            let umin = (rem_secs % 3_600) / 60;
-            let usec = rem_secs % 60;
-            return if show_ms {
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
-                    uy, um, ud, uh, umin, usec, ms_digits
-                )
-            } else {
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                    uy, um, ud, uh, umin, usec
-                )
-            };
-        }
-        return raw.to_string();
+    if let Some(parsed) = parse_flexible_datetime(s, prefer_day_first) {
+        let (fy, fm, fd, fh, fmin, fs) = parsed.to_utc_components();
+        let ms_str = std::str::from_utf8(&parsed.ms_digits).unwrap_or("000");
+        return if show_ms {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+                fy, fm, fd, fh, fmin, fs, ms_str
+            )
+        } else {
+            format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", fy, fm, fd, fh, fmin, fs)
+        };
     }
-
-    let Ok(year) = s[0..4].parse::<i64>() else {
-        return raw.to_string();
-    };
-    let Ok(month) = s[5..7].parse::<i64>() else {
-        return raw.to_string();
-    };
-    let Ok(day) = s[8..10].parse::<i64>() else {
-        return raw.to_string();
-    };
-    let Ok(hour) = s[11..13].parse::<i64>() else {
-        return raw.to_string();
-    };
-    let Ok(min) = s[14..16].parse::<i64>() else {
-        return raw.to_string();
-    };
-    let Ok(sec) = s[17..19].parse::<i64>() else {
-        return raw.to_string();
-    };
-
-    let rest = s[19..].trim();
-    let (ms_digits, tz_part) = extract_ms_and_tz(rest);
-    let tz_offset_secs = parse_tz_offset_seconds(tz_part);
-
-    let (final_y, final_m, final_d, final_h, final_min, final_s) = match tz_offset_secs {
-        Some(offset) if offset != 0 => {
-            let days = civil_to_days(year, month, day);
-            let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec - offset;
-            let utc_days = total_secs.div_euclid(86_400);
-            let rem_secs = total_secs.rem_euclid(86_400);
-            let (uy, um, ud) = days_to_civil(utc_days);
-            let uh = rem_secs / 3_600;
-            let umin = (rem_secs % 3_600) / 60;
-            let usec = rem_secs % 60;
-            (uy, um, ud, uh, umin, usec)
-        }
-        _ => (year, month, day, hour, min, sec),
-    };
-
-    if show_ms {
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
-            final_y, final_m, final_d, final_h, final_min, final_s, ms_digits
-        )
-    } else {
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            final_y, final_m, final_d, final_h, final_min, final_s
-        )
+    if let Some((utc_secs, ms_digits)) = parse_epoch_timestamp(s, true) {
+        let utc_days = utc_secs.div_euclid(86_400);
+        let rem_secs = utc_secs.rem_euclid(86_400);
+        let (uy, um, ud) = days_to_civil(utc_days);
+        let uh = rem_secs / 3_600;
+        let umin = (rem_secs % 3_600) / 60;
+        let usec = rem_secs % 60;
+        let ms_str = std::str::from_utf8(&ms_digits).unwrap_or("000");
+        return if show_ms {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+                uy, um, ud, uh, umin, usec, ms_str
+            )
+        } else {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                uy, um, ud, uh, umin, usec
+            )
+        };
     }
+    raw.to_string()
 }
 
-/// Extracts a 3-digit millisecond string and the remaining timezone suffix from a timestamp tail.
-fn extract_ms_and_tz(rest: &str) -> (String, &str) {
-    let mut ms = String::with_capacity(3);
-    let mut idx = 0;
-    let bytes = rest.as_bytes();
+/// Writes the canonical `YYYY-MM-DD HH:MM:SS.SSS` sort/filter key into a reused `String` buffer with zero per-row allocations.
+#[inline]
+pub fn write_normalized_ts_sort_key(raw: &str, prefer_day_first: bool, out: &mut String) {
+    let s = raw.trim();
+    if is_already_canonical_ts(s, true) {
+        out.push_str(s);
+        return;
+    }
+    if is_already_canonical_ts(s, false) {
+        out.push_str(s);
+        out.push_str(".000");
+        return;
+    }
+    if let Some(parsed) = parse_flexible_datetime(s, prefer_day_first) {
+        let (fy, fm, fd, fh, fmin, fs) = parsed.to_utc_components();
+        let ms_str = std::str::from_utf8(&parsed.ms_digits).unwrap_or("000");
+        let _ = write!(
+            out,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+            fy, fm, fd, fh, fmin, fs, ms_str
+        );
+        return;
+    }
+    if let Some((utc_secs, ms_digits)) = parse_epoch_timestamp(s, true) {
+        let utc_days = utc_secs.div_euclid(86_400);
+        let rem_secs = utc_secs.rem_euclid(86_400);
+        let (uy, um, ud) = days_to_civil(utc_days);
+        let uh = rem_secs / 3_600;
+        let umin = (rem_secs % 3_600) / 60;
+        let usec = rem_secs % 60;
+        let ms_str = std::str::from_utf8(&ms_digits).unwrap_or("000");
+        let _ = write!(
+            out,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+            uy, um, ud, uh, umin, usec, ms_str
+        );
+        return;
+    }
+    out.push_str(s);
+}
 
-    if !bytes.is_empty() && (bytes[0] == b'.' || bytes[0] == b',') {
-        idx += 1;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            if ms.len() < 3 {
-                ms.push(bytes[idx] as char);
-            }
-            idx += 1;
-        }
+/// Normalizes a Time Slicer `From (>=)` or `To (<=)` user input bound into `YYYY-MM-DD HH:MM:SS.SSS`
+/// (supporting ISO, `DD/MM/YYYY`, `MM/DD/YYYY`, date-only `YYYY-MM-DD` / `DD/MM/YYYY`, and Unix epochs).
+pub fn normalize_timestamp_bound(raw: &str, is_upper_bound: bool, prefer_day_first: bool) -> String {
+    let s = raw.trim();
+    if let Some(parsed) = parse_flexible_datetime(s, prefer_day_first) {
+        let (fy, fm, fd, fh, fmin, fs) = parsed.to_utc_components();
+        let ms_str = if parsed.has_explicit_ms {
+            std::str::from_utf8(&parsed.ms_digits).unwrap_or("000")
+        } else if is_upper_bound {
+            "999"
+        } else {
+            "000"
+        };
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+            fy, fm, fd, fh, fmin, fs, ms_str
+        );
     }
-    while ms.len() < 3 {
-        ms.push('0');
+    // Support date-only input in Time Slicer (e.g. "2026-12-01" or "01/12/2026")
+    let synthetic = if is_upper_bound {
+        format!("{} 23:59:59.999", s)
+    } else {
+        format!("{} 00:00:00.000", s)
+    };
+    if let Some(parsed) = parse_flexible_datetime(&synthetic, prefer_day_first) {
+        let (fy, fm, fd, fh, fmin, fs) = parsed.to_utc_components();
+        let ms_str = std::str::from_utf8(&parsed.ms_digits).unwrap_or("000");
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+            fy, fm, fd, fh, fmin, fs, ms_str
+        );
     }
-    (ms, rest[idx..].trim())
+    if let Some((utc_secs, ms_digits)) = parse_epoch_timestamp(s, true) {
+        let utc_days = utc_secs.div_euclid(86_400);
+        let rem_secs = utc_secs.rem_euclid(86_400);
+        let (uy, um, ud) = days_to_civil(utc_days);
+        let uh = rem_secs / 3_600;
+        let umin = (rem_secs % 3_600) / 60;
+        let usec = rem_secs % 60;
+        let ms_str = std::str::from_utf8(&ms_digits).unwrap_or("000");
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{}",
+            uy, um, ud, uh, umin, usec, ms_str
+        );
+    }
+    s.to_string()
+}
+
+/// Normalizes a timestamp string to UTC `YYYY-MM-DD HH:MM:SS` (plus optional `.ms`), defaulting to day-first on year-last dates.
+#[allow(dead_code)]
+pub fn normalize_timestamp_cell(raw: &str, show_ms: bool) -> String {
+    normalize_timestamp_with_order(raw, show_ms, true)
 }
 
 /// Parses a timezone suffix (`Z`, `UTC`, `+02:00`, `-0500`, `UTC+2`) into an offset in seconds from UTC.
@@ -729,11 +1049,15 @@ fn days_to_civil(z: i64) -> (i64, i64, i64) {
 }
 
 /// Selects the best default column for the Time Slicer based on verified `[TS]` columns and common DFIR names.
-pub fn guess_time_column(cols: &[String], verified_ts_cols: &HashSet<String>) -> String {
+pub fn guess_time_column(
+    cols: &[String],
+    verified_ts_cols: &HashMap<String, TsDateOrder>,
+) -> String {
     let candidates = [
         "TimeCreated",
         "Timestamp",
         "datetime",
+        "@timestamp",
         "LastModified0x10",
         "LastModified",
         "LastRun",
@@ -743,13 +1067,13 @@ pub fn guess_time_column(cols: &[String], verified_ts_cols: &HashSet<String>) ->
     for cand in candidates {
         if let Some(found) = cols
             .iter()
-            .find(|c| c.eq_ignore_ascii_case(cand) && verified_ts_cols.contains(*c))
+            .find(|c| c.eq_ignore_ascii_case(cand) && verified_ts_cols.contains_key(*c))
         {
             return found.clone();
         }
     }
     for c in cols {
-        if verified_ts_cols.contains(c) {
+        if verified_ts_cols.contains_key(c) {
             return c.clone();
         }
     }
@@ -1254,4 +1578,59 @@ fn format_xml_like_checked(input: &str) -> Result<String, String> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polars_core::prelude::{NamedFrom, Series};
+
+    #[test]
+    fn test_flexible_locale_and_comma_timestamps() {
+        // DD/MM/YYYY, HH:MM:SS.SSS (e.g. Kibana / en-GB CSV export)
+        assert!(is_parseable_timestamp("01/12/2025, 19:48:20.000"));
+        assert_eq!(
+            normalize_timestamp_with_order("01/12/2025, 19:48:20.000", false, true),
+            "2025-12-01 19:48:20"
+        );
+        assert_eq!(
+            normalize_timestamp_with_order("01/12/2025, 19:48:20.125", true, true),
+            "2025-12-01 19:48:20.125"
+        );
+
+        // MM/DD/YYYY with 12-hour AM/PM
+        assert_eq!(
+            normalize_timestamp_with_order("12/01/2025, 7:48:20.000 PM", false, false),
+            "2025-12-01 19:48:20"
+        );
+        assert_eq!(
+            normalize_timestamp_with_order("12/25/2025, 12:05:00 AM", false, true),
+            "2025-12-25 00:05:00"
+        );
+
+        // DD.MM.YYYY with explicit timezone offset -> UTC
+        assert_eq!(
+            normalize_timestamp_with_order("15.06.2025 10:30:00 +02:00", false, true),
+            "2025-06-15 08:30:00"
+        );
+
+        // Column-wide DMY vs MDY disambiguation
+        let dmy_df = DataFrame::new(vec![Series::new(
+            "Time".into(),
+            &["01/12/2025, 19:48:20.000", "18/12/2025, 08:00:00.000"],
+        )
+        .into()])
+        .unwrap();
+        let dmy_cols = detect_timestamp_columns(&dmy_df, &["Time".to_string()]);
+        assert_eq!(dmy_cols.get("Time"), Some(&TsDateOrder::DayFirst));
+
+        let mdy_df = DataFrame::new(vec![Series::new(
+            "Time".into(),
+            &["12/01/2025, 19:48:20.000", "12/18/2025, 08:00:00.000"],
+        )
+        .into()])
+        .unwrap();
+        let mdy_cols = detect_timestamp_columns(&mdy_df, &["Time".to_string()]);
+        assert_eq!(mdy_cols.get("Time"), Some(&TsDateOrder::MonthFirst));
+    }
 }

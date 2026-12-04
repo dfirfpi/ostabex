@@ -1,12 +1,17 @@
 # Changelog
 
-## [1.1.2] - 2026-12-02
+## [1.1.3]
+
+- Added single-key shortcuts "v" (open/close Unique Values popup) and "g" (toggle Group-By) for the column currently under the mouse pointer.
+- Added timestamp detection, UTC normalization, chronological sorting, and Time Slicer support for DD/MM/YYYY and MM/DD/YYYY formats (including comma separators like "DD/MM/YYYY, HH:MM:SS.SSS" and 12-hour AM/PM), with automatic DMY/MDY disambiguation and a toolbar DMY/MDY toggle.
+
+## [1.1.2]
 
 - Added automatic detection and support for pipe ("|") and semicolon (";") CSV delimiters in addition to comma (",") and tab ("\t").
 - Extended pre-flight file validation to fall back from 16 KB up to 1 MB for long initial lines (such as large nested JSONL records), logging explicitly whether validation failed due to invalid file format or reaching the 1 MB first-line limit.
 - Added deduplicated warning log entries in Logs (N) with row, column, and short reason whenever Row Inspector pretty-printing fails and reverts to raw text.
 
-## [1.1.1] - 2026-12-02
+## [1.1.1]
 
 - Global regex search now also matches comments on tagged rows.
 - Added a 1 second debounce delay on global regex search while keeping 120ms on column and time filters.
@@ -14,7 +19,7 @@
 - Fixed empty/blank cell filtering in the [v] unique values popup, ^$ regex searches, !~ exclusions, right-click menu, and Grouped Summary.
 - Fixed row selection click delay so rows highlight immediately on mouse press.
 
-## [1.1.0] - 2026-12-01
+## [1.1.0]
 
 - Added 3 independent views (View1, View2, View3) with Ctrl+1..3 / Alt+1..3 shortcuts.
 - Added 512-character comments on tagged rows, saved in .ostabex_tags and exported in CSV.

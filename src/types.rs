@@ -140,6 +140,23 @@ pub enum DetectedFileFormat {
     Delimited(u8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TsDateOrder {
+    /// Unambiguous ISO `YYYY-MM-DD` / `YYYY/MM/DD` or Unix epoch timestamps.
+    YearFirstOrEpoch,
+    /// Day-first year-last timestamps such as `DD/MM/YYYY, HH:MM:SS.SSS` or `DD.MM.YYYY HH:MM:SS`.
+    DayFirst,
+    /// Month-first year-last timestamps such as `MM/DD/YYYY, HH:MM:SS PM`.
+    MonthFirst,
+}
+
+impl TsDateOrder {
+    #[inline]
+    pub fn prefers_day_first(self) -> bool {
+        !matches!(self, Self::MonthFirst)
+    }
+}
+
 /// Zero-copy cell string extraction for StringChunked columns, falling back to formatted AnyValue
 /// only for non-string (e.g. numeric) columns. Eliminates thousands of heap allocations per frame.
 #[inline]

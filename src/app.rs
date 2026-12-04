@@ -2,8 +2,8 @@ use crate::formatter;
 use crate::loader;
 use crate::persistence;
 use crate::types::{
-    escape_regex_literal, get_cell_cow, DetectedFileFormat, FilterOp, UiActions, ViewSlot,
-    APP_NAME, APP_VERSION, DEFAULT_FONT_SIZE, FILTER_DEBOUNCE_MS, FONT_SIZE_OPTIONS,
+    escape_regex_literal, get_cell_cow, DetectedFileFormat, FilterOp, TsDateOrder, UiActions,
+    ViewSlot, APP_NAME, APP_VERSION, DEFAULT_FONT_SIZE, FILTER_DEBOUNCE_MS, FONT_SIZE_OPTIONS,
     GLOBAL_REGEX_DEBOUNCE_MS, INTERNAL_ID_COL, MAX_FONT_SIZE, MAX_LOG_ENTRIES,
     MAX_TAG_COMMENT_CHARS, MIN_FONT_SIZE, NUM_VIEWS,
 };
@@ -12,12 +12,12 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use polars_core::prelude::{
-    BooleanChunked, Column as PolarsColumn, DataFrame, DataType, NamedFrom, Series,
+    BooleanChunked, Column as PolarsColumn, DataFrame, DataType, IntoColumn, NamedFrom, Series,
     SortMultipleOptions,
 };
 use polars_io::csv::write::CsvWriter;
 use polars_io::SerWriter;
-use polars_lazy::prelude::{col, len, lit, Expr, IntoLazy, LazyFrame};
+use polars_lazy::prelude::{col, len, lit, Expr, GetOutput, IntoLazy, LazyFrame};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
@@ -46,7 +46,7 @@ pub struct TimelineApp {
     pub layout_epoch: u64,
 
     // Verified Timestamp & Numeric Columns
-    pub timestamp_columns: HashSet<String>,
+    pub timestamp_columns: HashMap<String, TsDateOrder>,
     pub numeric_columns: HashSet<String>,
 
     // Navigation & Scroll Triggers
@@ -75,6 +75,7 @@ pub struct TimelineApp {
 
     // Interactive Gesture & Popup State
     pub dragged_col: Option<(usize, egui::Pos2)>,
+    pub hovered_grid_col: Option<String>,
     pub active_popup_col: Option<String>,
     pub popup_distinct_vals: Vec<(String, u32)>,
     pub popup_search: String,
@@ -98,7 +99,7 @@ impl Default for TimelineApp {
             frozen_data_cols: 0,
             h_scroll_col: 0,
             layout_epoch: 0,
-            timestamp_columns: HashSet::new(),
+            timestamp_columns: HashMap::new(),
             numeric_columns: HashSet::new(),
             scroll_to_row: None,
             reset_vscroll_to_top: false,
@@ -121,6 +122,7 @@ impl Default for TimelineApp {
             status_msg: String::new(),
             pending_debounce_until: None,
             dragged_col: None,
+            hovered_grid_col: None,
             active_popup_col: None,
             popup_distinct_vals: Vec::new(),
             popup_search: String::new(),
@@ -799,6 +801,7 @@ impl TimelineApp {
                 let restored_layout = self.load_view_settings();
                 let restored_tags = self.load_tags_sidecar(df_with_id.height());
                 self.layout_epoch = self.layout_epoch.wrapping_add(1);
+                self.hovered_grid_col = None;
                 self.active_popup_col = None;
 
                 self.log_info(format!(
@@ -900,20 +903,21 @@ impl TimelineApp {
         }
 
         if !v.time_col.is_empty() && self.all_columns.contains(&v.time_col) {
-            let mut t_col = col(&v.time_col).cast(DataType::String);
-            if self.timestamp_columns.contains(&v.time_col) {
-                t_col = t_col
-                    .str()
-                    .replace_all(lit("/"), lit("-"), true)
-                    .str()
-                    .replace(lit("T"), lit(" "), true);
-            }
+            let ts_order = self.timestamp_columns.get(&v.time_col).copied();
+            let prefer_dmy = ts_order.map_or(true, |o| o.prefers_day_first());
+            let t_col = if let Some(order) = ts_order {
+                Self::normalized_ts_expr(&v.time_col, order)
+            } else {
+                col(&v.time_col).cast(DataType::String)
+            };
             if !v.time_from.trim().is_empty() {
-                let norm_from = formatter::normalize_timestamp_cell(v.time_from.trim(), false);
+                let norm_from =
+                    formatter::normalize_timestamp_bound(v.time_from.trim(), false, prefer_dmy);
                 lf = lf.filter(t_col.clone().gt_eq(lit(norm_from)));
             }
             if !v.time_to.trim().is_empty() {
-                let norm_to = formatter::normalize_timestamp_cell(v.time_to.trim(), false);
+                let norm_to =
+                    formatter::normalize_timestamp_bound(v.time_to.trim(), true, prefer_dmy);
                 lf = lf.filter(t_col.lt_eq(lit(norm_to)));
             }
         }
@@ -983,6 +987,21 @@ impl TimelineApp {
             .unwrap_or_default()
     }
 
+    /// Builds a Polars `Expr` normalizing `[TS]` strings to canonical `YYYY-MM-DD HH:MM:SS.SSS` for chronological sorting and time slicing.
+    fn normalized_ts_expr(col_name: &str, order: TsDateOrder) -> Expr {
+        let prefer_dmy = order.prefers_day_first();
+        col(col_name).cast(DataType::String).map(
+            move |c: PolarsColumn| {
+                let ca = c.str()?;
+                let out = ca.apply_into_string_amortized(|val, buf| {
+                    formatter::write_normalized_ts_sort_key(val, prefer_dmy, buf);
+                });
+                Ok(Some(out.into_column()))
+            },
+            GetOutput::from_type(DataType::String),
+        )
+    }
+
     /// Executes the Polars filter, sort, tag mask, and single-pass group-by pipeline for the active view.
     pub fn recompute_view(&mut self) {
         self.pending_debounce_until = None;
@@ -1001,6 +1020,8 @@ impl TimelineApp {
 
             if self.numeric_columns.contains(scol) {
                 lf = lf.sort_by_exprs([col(scol).cast(DataType::Float64)], sort_opts);
+            } else if let Some(&ts_order) = self.timestamp_columns.get(scol) {
+                lf = lf.sort_by_exprs([Self::normalized_ts_expr(scol, ts_order)], sort_opts);
             } else {
                 lf = lf.sort([scol.as_str()], sort_opts);
             }
@@ -1047,6 +1068,9 @@ impl TimelineApp {
                     if g_sort_col != "Count" && self.numeric_columns.contains(&g_sort_col) {
                         grouped_lf = grouped_lf
                             .sort_by_exprs([col(&g_sort_col).cast(DataType::Float64)], g_opts);
+                    } else if let Some(&ts_order) = self.timestamp_columns.get(&g_sort_col) {
+                        grouped_lf = grouped_lf
+                            .sort_by_exprs([Self::normalized_ts_expr(&g_sort_col, ts_order)], g_opts);
                     } else {
                         grouped_lf = grouped_lf.sort([g_sort_col.as_str()], g_opts);
                     }
@@ -1127,11 +1151,16 @@ impl TimelineApp {
     /// Formats a grid cell value with either UTC timestamp normalization or Arabic/BiDi/RTLO shaping.
     pub fn format_cell_text(&self, col_name: &str, raw_clean: &str) -> String {
         let v = self.view();
-        if v.normalize_ts && self.timestamp_columns.contains(col_name) {
-            formatter::normalize_timestamp_cell(raw_clean, v.show_ts_ms)
-        } else {
-            formatter::shape_bidi_and_rtlo(raw_clean)
+        if v.normalize_ts {
+            if let Some(&order) = self.timestamp_columns.get(col_name) {
+                return formatter::normalize_timestamp_with_order(
+                    raw_clean,
+                    v.show_ts_ms,
+                    order.prefers_day_first(),
+                );
+            }
         }
+        formatter::shape_bidi_and_rtlo(raw_clean)
     }
 
     /// Computes optimal column width from a 250-row sample, counting wide CJK characters as 2 units.
@@ -1374,6 +1403,41 @@ impl TimelineApp {
 
         if ctx.wants_keyboard_input() {
             return need_recompute;
+        }
+
+        if self.raw_df.is_some()
+            && self.file_open_error_modal.is_none()
+            && self.tag_write_error_modal.is_none()
+        {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::V)) {
+                if let Some(col_name) = self.hovered_grid_col.clone() {
+                    if self.active_popup_col.as_deref() == Some(col_name.as_str()) {
+                        self.active_popup_col = None;
+                    } else {
+                        self.populate_distinct_popup(&col_name);
+                        self.active_popup_col = Some(col_name);
+                    }
+                    ctx.request_repaint();
+                } else if self.active_popup_col.is_some() {
+                    self.active_popup_col = None;
+                    ctx.request_repaint();
+                }
+            }
+
+            if self.active_popup_col.is_none()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::G))
+            {
+                if let Some(col_name) = self.hovered_grid_col.clone() {
+                    if let Some(pos) = self.view().group_by_cols.iter().position(|c| c == &col_name)
+                    {
+                        self.view_mut().group_by_cols.remove(pos);
+                    } else {
+                        self.view_mut().group_by_cols.push(col_name);
+                    }
+                    need_recompute = true;
+                    ctx.request_repaint();
+                }
+            }
         }
 
         let num_rows = self.view().view_df.as_ref().map_or(0, |df| df.height());
@@ -1619,13 +1683,50 @@ impl TimelineApp {
                 self.view_mut().normalize_ts = !norm_ts;
             }
             let show_ms = self.view().show_ts_ms;
-            if self.view().normalize_ts
-                && ui
+            if self.view().normalize_ts {
+                if ui
                     .selectable_label(show_ms, ".ms")
                     .on_hover_text("Include milliseconds (.SSS) when TS Norm is active")
                     .clicked()
-            {
-                self.view_mut().show_ts_ms = !show_ms;
+                {
+                    self.view_mut().show_ts_ms = !show_ms;
+                }
+                let year_last_order = self
+                    .timestamp_columns
+                    .values()
+                    .copied()
+                    .find(|&o| o != TsDateOrder::YearFirstOrEpoch);
+                if let Some(cur_order) = year_last_order {
+                    let order_label = if cur_order == TsDateOrder::MonthFirst {
+                        "MDY"
+                    } else {
+                        "DMY"
+                    };
+                    if ui
+                        .button(order_label)
+                        .on_hover_text(
+                            "Year-last date order (DD/MM/YYYY vs MM/DD/YYYY): auto-detected across timeline; click to flip DMY / MDY",
+                        )
+                        .clicked()
+                    {
+                        let next_order = if cur_order == TsDateOrder::MonthFirst {
+                            TsDateOrder::DayFirst
+                        } else {
+                            TsDateOrder::MonthFirst
+                        };
+                        for ord in self.timestamp_columns.values_mut() {
+                            if *ord != TsDateOrder::YearFirstOrEpoch {
+                                *ord = next_order;
+                            }
+                        }
+                        for (idx, slot) in self.views.iter_mut().enumerate() {
+                            if idx != self.active_view {
+                                slot.dirty = true;
+                            }
+                        }
+                        actions.trigger_recompute = true;
+                    }
+                }
             }
 
             let inspector_pretty = self.view().inspector_pretty;
@@ -2156,6 +2257,11 @@ impl TimelineApp {
                             "Tag / Untag selected rows (edit 512-char comment in Inspector; saved in <file>.ostabex_tags or Tag Dir)",
                         );
                         ui.end_row();
+                        ui.strong("v / g (with mouse over a column)");
+                        ui.label(
+                            "Press 'v' to open/close Unique Values popup, or 'g' to toggle Group-By on the hovered column",
+                        );
+                        ui.end_row();
                         ui.strong("Enter or Double-Click Row");
                         ui.label(
                             "Open Row Inspector (shows TAG Comment if tagged + ALL columns including hidden ones)",
@@ -2208,9 +2314,9 @@ impl TimelineApp {
                         ui.strong("Drag Header Left / Right");
                         ui.label("Move / reorder column position");
                         ui.end_row();
-                        ui.strong("Click [v] on Header");
+                        ui.strong("Click [v] / [G] (or press v / g)");
                         ui.label(
-                            "Open distinct-value checkbox list (computed from current filtered view)",
+                            "Open distinct-value checkbox list ([v] / 'v') or group by column ([G] / 'g')",
                         );
                         ui.end_row();
                     });
@@ -2412,8 +2518,16 @@ impl TimelineApp {
             let raw_clean = raw_cow.into_owned();
             let mut pretty_failed = false;
 
-            let pre_formatted = if self.timestamp_columns.contains(col_name) && normalize_ts {
-                formatter::normalize_timestamp_cell(&raw_clean, show_ts_ms)
+            let pre_formatted = if let Some(&ts_order) = self
+                .timestamp_columns
+                .get(col_name)
+                .filter(|_| normalize_ts)
+            {
+                formatter::normalize_timestamp_with_order(
+                    &raw_clean,
+                    show_ts_ms,
+                    ts_order.prefers_day_first(),
+                )
             } else if inspector_pretty {
                 match formatter::try_pretty_print_dfir(&raw_clean) {
                     Ok(pretty_str) => pretty_str,
@@ -2706,7 +2820,7 @@ impl TimelineApp {
         }
 
         let active_col = self.active_filter_color();
-        let type_badge = if self.timestamp_columns.contains(col_name) {
+        let type_badge = if self.timestamp_columns.contains_key(col_name) {
             "[TS] "
         } else if self.numeric_columns.contains(col_name) {
             "[#] "
@@ -2803,7 +2917,9 @@ impl TimelineApp {
                 };
                 if ui
                     .small_button(popup_btn)
-                    .on_hover_text("Filter by unique values in current filtered view")
+                    .on_hover_text(
+                        "Filter by unique values in current filtered view (or press 'v' while hovering column)",
+                    )
                     .clicked()
                 {
                     actions.open_popup_for = Some(col_name.to_string());
@@ -2811,7 +2927,7 @@ impl TimelineApp {
 
                 if ui
                     .small_button("[G]")
-                    .on_hover_text("Group by this column")
+                    .on_hover_text("Group by this column (or press 'g' while hovering column)")
                     .clicked()
                     && !self.view().group_by_cols.iter().any(|c| c == col_name)
                 {
@@ -2855,6 +2971,7 @@ impl TimelineApp {
         let row_h = self.row_height(ctx);
         let header_h = self.header_height();
         let cur_font_size = self.font_size;
+        self.hovered_grid_col = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(df) = self.view().view_df.clone() else {
@@ -2934,6 +3051,22 @@ impl TimelineApp {
             ui.push_id(("unified_ostabex_grid", self.layout_epoch), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
+                let grid_full_rect = ui.available_rect_before_wrap();
+                let pointer_in_grid_x = if !ctx.memory(|m| m.any_popup_open())
+                    && self.active_popup_col.is_none()
+                    && self.file_open_error_modal.is_none()
+                    && self.tag_write_error_modal.is_none()
+                    && !self.show_help
+                    && !self.show_logs
+                    && ui.rect_contains_pointer(grid_full_rect)
+                {
+                    ctx.input(|i| i.pointer.hover_pos())
+                        .filter(|p| p.x <= grid_full_rect.right() - 16.0)
+                        .map(|p| p.x)
+                } else {
+                    None
+                };
+
                 let body_top_y = ui.cursor().top() + header_h;
 
                 let mut builder = TableBuilder::new(ui)
@@ -2982,9 +3115,15 @@ impl TimelineApp {
 
                         for (slot_i, &col_idx) in active_col_indices.iter().enumerate() {
                             let col_name = &active_col_names[slot_i];
-                            header.col(|ui| {
+                            let (used_rect, hdr_resp) = header.col(|ui| {
                                 self.render_column_header(ui, ctx, col_idx, col_name, actions);
                             });
+                            if let Some(px) = pointer_in_grid_x {
+                                let col_rect = hdr_resp.rect.union(used_rect);
+                                if px >= col_rect.left() && px <= col_rect.right() {
+                                    self.hovered_grid_col = Some(col_name.clone());
+                                }
+                            }
                         }
 
                         header.col(|_ui| {});
