@@ -4,6 +4,8 @@
 
 - Added single-key shortcuts "v" (open/close Unique Values popup) and "g" (toggle Group-By) for the column currently under the mouse pointer.
 - Added timestamp detection, UTC normalization, chronological sorting, and Time Slicer support for DD/MM/YYYY and MM/DD/YYYY formats (including comma separators like "DD/MM/YYYY, HH:MM:SS.SSS" and 12-hour AM/PM), with automatic DMY/MDY disambiguation and a toolbar DMY/MDY toggle.
+- Added an "Export" button in the Unique Values ([v]) window to export all matching unique values (without counters) to a file.
+- Updated Row Inspector to display visible columns first (in grid order), followed by a separator and hidden columns below instead of repeating "(Hidden in Grid)" on every field.
 
 ## [1.1.2]
 

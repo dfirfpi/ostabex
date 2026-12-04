@@ -711,6 +711,7 @@ impl ParsedDateTime {
 }
 
 /// Checks if a string is a valid ISO or locale (`DD/MM/YYYY`, `MM/DD/YYYY`) timestamp.
+#[allow(dead_code)]
 pub fn is_parseable_timestamp(s: &str) -> bool {
     parse_flexible_datetime(s, true).is_some() || parse_flexible_datetime(s, false).is_some()
 }

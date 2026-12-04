@@ -20,7 +20,7 @@ use polars_io::SerWriter;
 use polars_lazy::prelude::{col, len, lit, Expr, GetOutput, IntoLazy, LazyFrame};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1144,6 +1144,126 @@ impl TimelineApp {
                         .unwrap_or(0);
                     self.popup_distinct_vals.push((val, count));
                 }
+            }
+        }
+    }
+
+    /// Exports all unique non-empty values (without counters) for `col_name` in the current view,
+    /// respecting any active search term in the Unique Values window.
+    pub fn export_distinct_values(&mut self, col_name: &str) {
+        let Some(base_lf) = self.build_filtered_lazyframe(Some(col_name)) else {
+            return;
+        };
+
+        let safe_col: String = col_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let default_name = format!("ostabex_unique_{}.txt", safe_col);
+
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Text (.txt)", &["txt"])
+            .add_filter("CSV (.csv)", &["csv"])
+            .add_filter("All Files (*)", &["*"])
+            .save_file()
+        else {
+            return;
+        };
+
+        let Ok(gdf) = base_lf
+            .group_by([col(col_name).cast(DataType::String).fill_null(lit(""))])
+            .agg([len().alias("Count")])
+            .sort(
+                ["Count"],
+                SortMultipleOptions::default().with_order_descending(true),
+            )
+            .collect()
+        else {
+            self.log_error(format!(
+                "Failed to compute unique values for column '{}'",
+                col_name
+            ));
+            return;
+        };
+
+        let Some(val_col) = gdf.get_columns().first() else {
+            return;
+        };
+
+        let search_lower = self.popup_search.to_lowercase();
+        let is_csv_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("csv"))
+            .unwrap_or(false);
+
+        match File::create(&path) {
+            Ok(file) => {
+                let mut writer = BufWriter::new(file);
+                let mut exported_count = 0usize;
+
+                for i in 0..gdf.height() {
+                    let Some(val_cow) = get_cell_cow(val_col, i) else {
+                        continue;
+                    };
+                    if val_cow.is_empty() {
+                        continue;
+                    }
+                    if !search_lower.is_empty() && !val_cow.to_lowercase().contains(&search_lower) {
+                        continue;
+                    }
+
+                    let write_res = if is_csv_ext
+                        && (val_cow.contains(',')
+                            || val_cow.contains('"')
+                            || val_cow.contains('\n')
+                            || val_cow.contains('\r'))
+                    {
+                        writeln!(writer, "\"{}\"", val_cow.replace('"', "\"\""))
+                    } else if val_cow.contains('\n') || val_cow.contains('\r') {
+                        let single_line = val_cow.replace('\r', "").replace('\n', " ");
+                        writeln!(writer, "{}", single_line)
+                    } else {
+                        writeln!(writer, "{}", val_cow)
+                    };
+
+                    if let Err(e) = write_res {
+                        self.log_error(format!(
+                            "Error writing unique values to {:?}: {}",
+                            path, e
+                        ));
+                        return;
+                    }
+                    exported_count += 1;
+                }
+
+                if let Err(e) = writer.flush() {
+                    self.log_error(format!(
+                        "Error flushing unique values file {:?}: {}",
+                        path, e
+                    ));
+                    return;
+                }
+
+                let msg = format!(
+                    "Exported {} unique values from '{}' to {:?}",
+                    exported_count, col_name, path
+                );
+                self.log_info(&msg);
+                self.status_msg = msg;
+            }
+            Err(e) => {
+                self.log_error(format!(
+                    "Export File Create Error {:?}: {}",
+                    path, e
+                ));
             }
         }
     }
@@ -2295,14 +2415,14 @@ impl TimelineApp {
                         ui.strong("Top Menu 'Locked: ...'");
                         ui.label("Scrollable dropdown to lock horizontal scrolling at any visible column");
                         ui.end_row();
-                        ui.strong("Top Menu 'TS Norm' / '.ms'");
+                        ui.strong("Top Menu 'TS Norm' / '.ms' / 'DMY|MDY'");
                         ui.label(
-                            "Normalize [TS] columns to YYYY-MM-DD HH:MM:SS (converts non-UTC offsets to UTC)",
+                            "Normalize ISO, DD/MM/YYYY, MM/DD/YYYY & epoch [TS] columns to UTC YYYY-MM-DD HH:MM:SS (click DMY/MDY to flip slash date order)",
                         );
                         ui.end_row();
                         ui.strong("Single-Click Header ([TS] / [#])");
                         ui.label(
-                            "Sort column ([Num] columns & Grouped Summary headers sort numerically)",
+                            "Sort column ([TS] sorts chronologically; [#] & Grouped Summary sort numerically)",
                         );
                         ui.end_row();
                         ui.strong("Double-Click Column Header");
@@ -2316,7 +2436,7 @@ impl TimelineApp {
                         ui.end_row();
                         ui.strong("Click [v] / [G] (or press v / g)");
                         ui.label(
-                            "Open distinct-value checkbox list ([v] / 'v') or group by column ([G] / 'g')",
+                            "Filter/Export unique values ([v] / 'v', use 'Export' to save list) or group by column ([G] / 'g')",
                         );
                         ui.end_row();
                     });
@@ -2332,6 +2452,7 @@ impl TimelineApp {
             return;
         };
         let mut is_open = true;
+        let mut export_clicked = false;
         egui::Window::new(format!("Filter Values (Current View): {}", popup_col))
             .open(&mut is_open)
             .collapsible(false)
@@ -2366,6 +2487,15 @@ impl TimelineApp {
                         entry.selected_values.clear();
                         actions.trigger_recompute = true;
                     }
+                    if ui
+                        .button("Export")
+                        .on_hover_text(
+                            "Export all matching unique values (without counters) to a file",
+                        )
+                        .clicked()
+                    {
+                        export_clicked = true;
+                    }
                 });
                 ui.separator();
 
@@ -2393,6 +2523,10 @@ impl TimelineApp {
                     }
                 });
             });
+
+        if export_clicked {
+            self.export_distinct_values(&popup_col);
+        }
 
         if !is_open {
             self.active_popup_col = None;
@@ -2493,22 +2627,28 @@ impl TimelineApp {
             .unwrap_or(row_idx as u32);
         let is_row_tagged = self.tagged_rows.contains_key(&row_id);
 
-        // Pre-format all fields for this row and detect if Pretty-Print failed on any column!
+        // Pre-format visible fields first (in current grid column order), then hidden fields!
         struct PreparedField {
             col_name: String,
             raw_clean: String,
             formatted: String,
             is_multiline: bool,
             has_rtlo: bool,
-            is_hidden_in_grid: bool,
             pretty_failed: bool,
         }
 
-        let mut prepared_fields = Vec::with_capacity(self.all_columns.len());
+        let mut visible_fields = Vec::with_capacity(self.visible_columns.len());
+        let mut hidden_fields = Vec::with_capacity(self.hidden_columns.len());
         let mut row_pretty_error: Option<String> = None;
         let mut new_pretty_log_entries: Vec<(String, String)> = Vec::new();
 
-        for col_name in &self.all_columns {
+        let ordered_cols = self
+            .visible_columns
+            .iter()
+            .map(|c| (c, false))
+            .chain(self.hidden_columns.iter().map(|c| (c, true)));
+
+        for (col_name, is_hidden) in ordered_cols {
             let Some(col_series) = df.column(col_name).ok() else {
                 continue;
             };
@@ -2554,17 +2694,20 @@ impl TimelineApp {
             let formatted = formatter::shape_bidi_and_rtlo(&pre_formatted);
             let is_multiline = formatted.contains('\n');
             let has_rtlo = formatted.contains("[RTLO!]") || formatted.contains("[LTRO!]");
-            let is_hidden_in_grid = self.hidden_columns.contains(col_name);
 
-            prepared_fields.push(PreparedField {
+            let field = PreparedField {
                 col_name: col_name.clone(),
                 raw_clean,
                 formatted,
                 is_multiline,
                 has_rtlo,
-                is_hidden_in_grid,
                 pretty_failed,
-            });
+            };
+            if is_hidden {
+                hidden_fields.push(field);
+            } else {
+                visible_fields.push(field);
+            }
         }
 
         for (col_name, err_reason) in new_pretty_log_entries {
@@ -2651,60 +2794,74 @@ impl TimelineApp {
                         ui.add_space(4.0);
                     }
 
-                    // 2. Iterate over ALL columns (`all_columns`), ignoring whether any column was hidden in the main grid!
-                    for field in &prepared_fields {
-                        let header_resp = ui.horizontal(|ui| {
-                            ui.label(RichText::new(&field.col_name).strong().color(accent));
-                            if field.is_hidden_in_grid {
-                                ui.weak("(Hidden in Grid)");
-                            }
-                            if field.pretty_failed {
-                                ui.colored_label(
-                                    Color32::from_rgb(235, 70, 70),
-                                    "(Pretty Failed — Raw)",
-                                );
-                            } else if field.is_multiline && inspector_pretty {
-                                ui.colored_label(pp_color, "(Formatted)");
-                            }
-                            if field.has_rtlo {
-                                ui.label(
-                                    RichText::new(" [RTLO!] ")
-                                        .color(Color32::WHITE)
-                                        .background_color(Color32::from_rgb(220, 40, 40))
-                                        .strong(),
-                                );
-                            }
-                        });
-                        Self::attach_cell_context_menu(
-                            &header_resp.response,
-                            ctx,
-                            &field.col_name,
-                            &field.raw_clean,
-                            Some(&field.formatted),
-                            actions,
-                        );
+                    let render_field =
+                        |ui: &mut egui::Ui, field: &PreparedField, actions: &mut UiActions| {
+                            let header_resp = ui.horizontal(|ui| {
+                                ui.label(RichText::new(&field.col_name).strong().color(accent));
+                                if field.pretty_failed {
+                                    ui.colored_label(
+                                        Color32::from_rgb(235, 70, 70),
+                                        "(Pretty Failed — Raw)",
+                                    );
+                                } else if field.is_multiline && inspector_pretty {
+                                    ui.colored_label(pp_color, "(Formatted)");
+                                }
+                                if field.has_rtlo {
+                                    ui.label(
+                                        RichText::new(" [RTLO!] ")
+                                            .color(Color32::WHITE)
+                                            .background_color(Color32::from_rgb(220, 40, 40))
+                                            .strong(),
+                                    );
+                                }
+                            });
+                            Self::attach_cell_context_menu(
+                                &header_resp.response,
+                                ctx,
+                                &field.col_name,
+                                &field.raw_clean,
+                                Some(&field.formatted),
+                                actions,
+                            );
 
-                        let mut display_slice = field.formatted.as_str();
-                        let edit_resp = ui.add(
-                            egui::TextEdit::multiline(&mut display_slice)
-                                .font(if field.is_multiline {
-                                    egui::TextStyle::Monospace
-                                } else {
-                                    egui::TextStyle::Body
-                                })
-                                .desired_rows(if field.is_multiline { 6 } else { 1 })
-                                .desired_width(f32::INFINITY),
-                        );
-                        Self::attach_cell_context_menu(
-                            &edit_resp,
-                            ctx,
-                            &field.col_name,
-                            &field.raw_clean,
-                            Some(&field.formatted),
-                            actions,
-                        );
+                            let mut display_slice = field.formatted.as_str();
+                            let edit_resp = ui.add(
+                                egui::TextEdit::multiline(&mut display_slice)
+                                    .id_salt(("inspector_field", &field.col_name))
+                                    .font(if field.is_multiline {
+                                        egui::TextStyle::Monospace
+                                    } else {
+                                        egui::TextStyle::Body
+                                    })
+                                    .desired_rows(if field.is_multiline { 6 } else { 1 })
+                                    .desired_width(f32::INFINITY),
+                            );
+                            Self::attach_cell_context_menu(
+                                &edit_resp,
+                                ctx,
+                                &field.col_name,
+                                &field.raw_clean,
+                                Some(&field.formatted),
+                                actions,
+                            );
 
+                            ui.add_space(4.0);
+                        };
+
+                    // 2. Render visible fields first (in current grid column order)
+                    for field in &visible_fields {
+                        render_field(ui, field, actions);
+                    }
+
+                    // 3. Separator + hidden fields below (if any columns are hidden)
+                    if !hidden_fields.is_empty() {
                         ui.add_space(4.0);
+                        ui.separator();
+                        ui.weak(format!("Hidden Columns ({})", hidden_fields.len()));
+                        ui.add_space(4.0);
+                        for field in &hidden_fields {
+                            render_field(ui, field, actions);
+                        }
                     }
                 });
             });
