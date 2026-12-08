@@ -28,6 +28,27 @@ I rely on Eric Zimmerman's excellent Timeline Explorer (TLE) every day, but beca
 
 ---
 
+## Command-Line Usage & Startup Options
+
+```text
+ostabex [OPTIONS] [FILE]
+```
+
+| Flag / Option | Description |
+|---|---|
+| `[FILE]` | Optional CSV, TSV, or JSONL (`.jsonl` / `.ndjson`) timeline file to open on startup. |
+| `--check` | Run startup pre-flight self-checks (environment, procedural icon, GPU adapters/devices, and system `.ttf` fonts) and exit. |
+| `--diag` | Print verbose stage-by-stage startup diagnostics to the terminal and write a trace to `ostabex_diag.log` in the OS temp folder (`%TEMP%\ostabex_diag.log` on Windows, `/tmp/ostabex_diag.log` on Linux/macOS) while launching the UI. |
+| `--renderer <MODE>` | Select graphics backend on Windows (`auto`, `dx12`, `warp`, `glow`, or `vulkan`; can also be set via `OSTABEX_RENDERER=<MODE>`). Default `auto` probes native DirectX 12 first and automatically falls back through `warp` (CPU software DX12) and `glow` (OpenGL) if the GPU driver fails. |
+| `--software` | Shorthand alias for `--renderer warp` (forces CPU software rendering on Windows). |
+| `--safe-fonts` | Skip scanning system `.ttf` fallback fonts and use built-in fonts only. |
+| `-h`, `--help` | Print command-line help and exit. |
+| `-V`, `--version` | Print version and exit. |
+
+On Windows, launching `ostabex` from `cmd.exe` or `PowerShell` automatically attaches to the parent console to display `--check`, `--diag`, `--help`, and error output without opening a console window when double-clicked from Explorer. Any fatal startup or driver fault is also written to `%TEMP%\ostabex_startup_error.log` (or `/tmp/ostabex_startup_error.log`).
+
+---
+
 ## Building (`Makefile`)
 
 | Command | Description |

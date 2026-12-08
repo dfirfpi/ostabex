@@ -1,0 +1,111 @@
+name: macOS (ARM64 & x86_64)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag to attach binaries to (e.g. v1.1.4)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build (macos-arm64 & macos-x86_64)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Install Stable Rust Toolchain (ARM64 + Intel Targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Install cargo-audit & cargo-auditable
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-auditable
+
+      - name: Cache Cargo Registry & Target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Audit Cargo.lock for Vulnerabilities
+        run: cargo audit
+
+      - name: Build Optimized Auditable Release Binary (macOS ARM64)
+        run: cargo auditable build --release --locked --target aarch64-apple-darwin
+        env:
+          CARGO_TERM_COLOR: always
+          RUSTFLAGS: "-C strip=symbols"
+
+      - name: Build Optimized Auditable Release Binary (macOS x86_64)
+        run: cargo auditable build --release --locked --target x86_64-apple-darwin
+        env:
+          CARGO_TERM_COLOR: always
+          RUSTFLAGS: "-C strip=symbols"
+
+      - name: Package & Audit Embedded Binary Metadata
+        shell: bash
+        run: |
+          mkdir -p release_assets
+          cp target/aarch64-apple-darwin/release/ostabex release_assets/ostabex-macos-arm64
+          cp target/x86_64-apple-darwin/release/ostabex release_assets/ostabex-macos-x86_64
+          cargo audit bin release_assets/ostabex-macos-arm64
+          cargo audit bin release_assets/ostabex-macos-x86_64
+
+      - name: Upload Binaries to Draft Release & Auto-Publish When Complete
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            sleep 5
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" --draft --title "$TAG" --generate-notes || true
+            fi
+          fi
+
+          IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft' | tr -d '\r')
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::Release $TAG is already published (immutable). Cannot attach new assets."
+            exit 1
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" release_assets/ostabex-macos-arm64 release_assets/ostabex-macos-x86_64 --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to upload macOS binaries to draft release $TAG."
+              exit 1
+            fi
+            sleep 5
+          done
+
+          ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name' | tr -d '\r')
+          READY=true
+          for req in ostabex-linux-x86_64 ostabex-windows-x86_64.exe ostabex-macos-arm64 ostabex-macos-x86_64; do
+            if ! echo "$ASSETS" | grep -Fxq "$req"; then
+              READY=false
+              break
+            fi
+          done
+
+          if [ "$READY" = "true" ]; then
+            echo "All 4 release binaries are present — publishing release $TAG..."
+            gh release edit "$TAG" --draft=false --latest || true
+          else
+            echo "Uploaded macOS binaries to draft release $TAG. Waiting for remaining OS builds."
+          fi

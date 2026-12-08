@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.4]
+
+- Fixed column drag-and-drop reordering so columns can be moved left-to-right as well as right-to-left.
+- Fixed horizontal scrolling resetting the vertical scroll position back to the top of the table.
+- Preserved row selection and centered the table view on the selected row when resetting or updating filters.
+- Fixed Windows startup failures on physical GPUs and High-DPI displays (switched default WGPU backend to native DX12 without Vulkan overlay probing, enabled full adapter texture resolution limits, validated system .ttf fonts, and added automatic DX12 -> WARP -> OpenGL Glow fallback).
+- Added startup pre-flight checks, CLI flags (`--check`, `--diag`, `--renderer dx12|warp|glow|vulkan`, `--safe-fonts`), Windows parent-console output attachment, and panic/Win32 SEH crash reporting to terminal, `%TEMP%\ostabex_startup_error.log`, and native error dialogs.
+- Fixed Windows startup theme mismatch where OS Light Mode overrode the default Dark theme until toggled twice.
+- Updated GitHub Actions release workflows to stage assets in a mutable Draft release (auto-publishing as an immutable release once all 4 OS binaries arrive) and merged macOS ARM64 + x86_64 builds onto a single runner.
+
 ## [1.1.3]
 
 - Added single-key shortcuts "v" (open/close Unique Values popup) and "g" (toggle Group-By) for the column currently under the mouse pointer.

@@ -43,6 +43,7 @@ pub struct TimelineApp {
     pub widths_dirty: bool,
     pub frozen_data_cols: usize,
     pub h_scroll_col: usize,
+    pub file_epoch: u64,
     pub layout_epoch: u64,
 
     // Verified Timestamp & Numeric Columns
@@ -80,6 +81,7 @@ pub struct TimelineApp {
     pub popup_distinct_vals: Vec<(String, u32)>,
     pub popup_search: String,
     pub show_help: bool,
+    pub startup_frames_rendered: u8,
 }
 
 impl Default for TimelineApp {
@@ -98,6 +100,7 @@ impl Default for TimelineApp {
             widths_dirty: false,
             frozen_data_cols: 0,
             h_scroll_col: 0,
+            file_epoch: 0,
             layout_epoch: 0,
             timestamp_columns: HashMap::new(),
             numeric_columns: HashSet::new(),
@@ -127,6 +130,7 @@ impl Default for TimelineApp {
             popup_distinct_vals: Vec::new(),
             popup_search: String::new(),
             show_help: false,
+            startup_frames_rendered: 0,
         }
     }
 }
@@ -156,6 +160,53 @@ impl TimelineApp {
         } else {
             Color32::from_rgb(15, 135, 55)
         }
+    }
+
+    /// Validates that `bytes` is a single-face TrueType (`sfnt`) font with intact required tables
+    /// before passing it to `egui`/`ab_glyph` (which panics on `.ttc`, CFF/OTF, or cloud-stub files).
+    pub fn is_valid_truetype_sfnt(bytes: &[u8]) -> bool {
+        if bytes.len() < 12 {
+            return false;
+        }
+        let magic = &bytes[0..4];
+        if magic != [0x00, 0x01, 0x00, 0x00] && magic != b"true" {
+            return false;
+        }
+        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        if num_tables == 0 || num_tables > 128 {
+            return false;
+        }
+        let Some(dir_end) = 12usize.checked_add(num_tables.saturating_mul(16)) else {
+            return false;
+        };
+        if dir_end > bytes.len() {
+            return false;
+        }
+
+        let mut required_mask: u8 = 0;
+        for i in 0..num_tables {
+            let rec = &bytes[12 + i * 16..12 + (i + 1) * 16];
+            let tag = &rec[0..4];
+            let offset = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+            let length = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+            let Some(end) = offset.checked_add(length) else {
+                return false;
+            };
+            if end > bytes.len() {
+                return false;
+            }
+            match tag {
+                b"cmap" => required_mask |= 1 << 0,
+                b"head" => required_mask |= 1 << 1,
+                b"hhea" => required_mask |= 1 << 2,
+                b"hmtx" => required_mask |= 1 << 3,
+                b"maxp" => required_mask |= 1 << 4,
+                b"loca" => required_mask |= 1 << 5,
+                b"glyf" => required_mask |= 1 << 6,
+                _ => {}
+            }
+        }
+        required_mask == 0x7F
     }
 
     /// Discovers and registers system `.ttf` fallback fonts for Arabic and CJK/Unicode text.
@@ -220,6 +271,13 @@ impl TimelineApp {
         let mut loaded_names = Vec::new();
         for (idx, path) in candidate_paths.iter().enumerate() {
             if let Ok(bytes) = std::fs::read(path) {
+                if !Self::is_valid_truetype_sfnt(&bytes) {
+                    self.log_warn(format!(
+                        "Skipped non-standard or stub font file '{}'",
+                        path.display()
+                    ));
+                    continue;
+                }
                 let font_name = format!("sys_fallback_{}", idx);
                 fonts
                     .font_data
@@ -238,12 +296,24 @@ impl TimelineApp {
             }
         }
 
-        ctx.set_fonts(fonts);
-        if !loaded_names.is_empty() {
-            self.log_info(format!(
-                "Loaded multilingual .ttf fallback fonts: {}",
-                loaded_names.join(", ")
-            ));
+        let set_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.set_fonts(fonts);
+        }));
+        match set_res {
+            Ok(()) => {
+                if !loaded_names.is_empty() {
+                    self.log_info(format!(
+                        "Loaded multilingual .ttf fallback fonts: {}",
+                        loaded_names.join(", ")
+                    ));
+                }
+            }
+            Err(_) => {
+                ctx.set_fonts(FontDefinitions::default());
+                self.log_warn(
+                    "System fallback font parsing failed; reverted safely to built-in fonts.",
+                );
+            }
         }
     }
 
@@ -274,6 +344,17 @@ impl TimelineApp {
 
     /// Applies the current Dark/Light theme and `10pt–16pt` font size to the egui context.
     pub fn apply_theme_and_font(&self, ctx: &egui::Context) {
+        ctx.set_theme(if self.dark_mode {
+            egui::ThemePreference::Dark
+        } else {
+            egui::ThemePreference::Light
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.dark_mode {
+            egui::SystemTheme::Dark
+        } else {
+            egui::SystemTheme::Light
+        }));
+
         let mut visuals = if self.dark_mode {
             egui::Visuals::dark()
         } else {
@@ -680,7 +761,7 @@ impl TimelineApp {
         }
         self.active_view = target_idx;
         self.active_popup_col = None;
-        self.reset_vscroll_to_top = true;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
 
         if self.raw_df.is_some() {
             if !self.view().dirty && self.view().view_df.is_some() {
@@ -796,10 +877,13 @@ impl TimelineApp {
                 self.hidden_columns.clear();
                 self.frozen_data_cols = 1.min(self.visible_columns.len());
                 self.h_scroll_col = 0;
+                self.scroll_to_row = None;
                 self.reset_vscroll_to_top = true;
+                self.dragged_col = None;
 
                 let restored_layout = self.load_view_settings();
                 let restored_tags = self.load_tags_sidecar(df_with_id.height());
+                self.file_epoch = self.file_epoch.wrapping_add(1);
                 self.layout_epoch = self.layout_epoch.wrapping_add(1);
                 self.hovered_grid_col = None;
                 self.active_popup_col = None;
@@ -1009,6 +1093,32 @@ impl TimelineApp {
             return;
         };
         let raw_height = raw.height();
+        let (had_selection, prev_selected_ids, prev_cursor_id, prev_anchor_id, prev_inspector_id) = {
+            let v = self.view();
+            let had_sel = !v.selected_rows.is_empty();
+            let mut sel_ids = HashSet::new();
+            let mut cur_id = None;
+            let mut anc_id = None;
+            let mut insp_id = None;
+
+            if let Some(old_df) = &v.view_df {
+                if let Ok(id_col) = old_df.column(INTERNAL_ID_COL).and_then(|c| c.u32()) {
+                    for &r in &v.selected_rows {
+                        if let Some(id) = id_col.get(r) {
+                            sel_ids.insert(id);
+                        }
+                    }
+                    cur_id = v
+                        .cursor_row
+                        .and_then(|r| id_col.get(r))
+                        .or_else(|| v.selected_rows.iter().copied().min().and_then(|r| id_col.get(r)));
+                    anc_id = v.anchor_row.and_then(|r| id_col.get(r));
+                    insp_id = v.inspector_row.and_then(|r| id_col.get(r));
+                }
+            }
+            (had_sel, sel_ids, cur_id, anc_id, insp_id)
+        };
+
         let Some(mut lf) = self.build_filtered_lazyframe(None) else {
             return;
         };
@@ -1080,15 +1190,64 @@ impl TimelineApp {
                     None
                 };
 
+                let mut new_selected_rows = HashSet::new();
+                let mut first_selected_new_idx = None;
+                let mut new_cursor_row = None;
+                let mut new_anchor_row = None;
+                let mut new_inspector_row = None;
+
+                if !prev_selected_ids.is_empty()
+                    || prev_cursor_id.is_some()
+                    || prev_anchor_id.is_some()
+                    || prev_inspector_id.is_some()
+                {
+                    if let Ok(id_u32) = filtered.column(INTERNAL_ID_COL).and_then(|c| c.u32()) {
+                        for (new_idx, opt_id) in id_u32.into_iter().enumerate() {
+                            let Some(id) = opt_id else {
+                                continue;
+                            };
+                            if prev_selected_ids.contains(&id) {
+                                new_selected_rows.insert(new_idx);
+                                if first_selected_new_idx.is_none() {
+                                    first_selected_new_idx = Some(new_idx);
+                                }
+                            }
+                            if Some(id) == prev_cursor_id {
+                                new_cursor_row = Some(new_idx);
+                            }
+                            if Some(id) == prev_anchor_id {
+                                new_anchor_row = Some(new_idx);
+                            }
+                            if Some(id) == prev_inspector_id {
+                                new_inspector_row = Some(new_idx);
+                            }
+                        }
+                    }
+                }
+
                 let v_mut = self.view_mut();
-                v_mut.selected_rows.clear();
-                v_mut.anchor_row = None;
-                v_mut.cursor_row = None;
-                v_mut.inspector_row = None;
-                v_mut.view_df = Some(Arc::new(filtered));
-                v_mut.grouped_df = new_grouped_df;
-                v_mut.dirty = false;
-                self.reset_vscroll_to_top = true;
+                if had_selection && !new_selected_rows.is_empty() {
+                    let target_cursor = new_cursor_row.or(first_selected_new_idx);
+                    v_mut.selected_rows = new_selected_rows;
+                    v_mut.cursor_row = target_cursor;
+                    v_mut.anchor_row = new_anchor_row.or(target_cursor);
+                    v_mut.inspector_row = new_inspector_row;
+                    v_mut.view_df = Some(Arc::new(filtered));
+                    v_mut.grouped_df = new_grouped_df;
+                    v_mut.dirty = false;
+                    self.scroll_to_row = target_cursor;
+                    self.reset_vscroll_to_top = false;
+                } else {
+                    v_mut.selected_rows.clear();
+                    v_mut.anchor_row = None;
+                    v_mut.cursor_row = None;
+                    v_mut.inspector_row = new_inspector_row;
+                    v_mut.view_df = Some(Arc::new(filtered));
+                    v_mut.grouped_df = new_grouped_df;
+                    v_mut.dirty = false;
+                    self.scroll_to_row = None;
+                    self.reset_vscroll_to_top = true;
+                }
 
                 self.status_msg = format!(
                     "View {} | Showing {} of {} rows | Tagged: {} | Frozen Cols: {} | Hidden Cols: {} | {}",
@@ -1969,6 +2128,7 @@ impl TimelineApp {
                 v.sort_col = None;
                 v.only_show_tagged = false;
                 self.active_popup_col = None;
+                self.pending_debounce_until = None;
                 actions.trigger_recompute = true;
             }
 
@@ -3018,7 +3178,7 @@ impl TimelineApp {
 
                 if title_resp.double_clicked() {
                     actions.col_to_autofit = Some(col_name.to_string());
-                } else if title_resp.clicked() {
+                } else if title_resp.clicked() && self.dragged_col.is_none() {
                     let next_desc = match &self.view().sort_col {
                         Some((sc, desc)) if sc == col_name => !*desc,
                         _ => false,
@@ -3028,42 +3188,11 @@ impl TimelineApp {
                 }
 
                 if title_resp.drag_started() {
-                    if let Some(pos) = ctx.pointer_interact_pos() {
+                    if let Some(pos) = ctx
+                        .pointer_interact_pos()
+                        .or_else(|| ctx.pointer_latest_pos())
+                    {
                         self.dragged_col = Some((col_idx, pos));
-                    }
-                }
-                if let Some((drag_idx, start_pos)) = self.dragged_col {
-                    if drag_idx == col_idx {
-                        if let Some(cur_pos) = ctx.pointer_interact_pos() {
-                            let delta_y = start_pos.y - cur_pos.y;
-                            egui::show_tooltip_at_pointer(
-                                ctx,
-                                ui.layer_id(),
-                                egui::Id::new("drag_col_tip"),
-                                |ui| {
-                                    if delta_y > 35.0 {
-                                        ui.colored_label(
-                                            Color32::from_rgb(255, 100, 100),
-                                            format!("Release to Hide '{}'", col_name),
-                                        );
-                                    } else {
-                                        ui.label(format!(
-                                            "Drop onto another column to move '{}' (or drag UP to hide)",
-                                            col_name
-                                        ));
-                                    }
-                                },
-                            );
-                            if !ctx.input(|i| i.pointer.any_down()) {
-                                if delta_y > 35.0 {
-                                    actions.col_to_hide = Some(col_idx);
-                                }
-                                self.dragged_col = None;
-                            }
-                        }
-                    } else if title_resp.hovered() && !ctx.input(|i| i.pointer.any_down()) {
-                        actions.col_swap = Some((drag_idx, col_idx));
-                        self.dragged_col = None;
                     }
                 }
 
@@ -3205,8 +3334,11 @@ impl TimelineApp {
                 Color32::from_rgb(15, 130, 45)
             };
 
-            ui.push_id(("unified_ostabex_grid", self.layout_epoch), |ui| {
+            let active_col = self.active_filter_color();
+
+            ui.push_id(("unified_ostabex_grid", self.file_epoch, self.active_view), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let grid_layer_id = ui.layer_id();
 
                 let grid_full_rect = ui.available_rect_before_wrap();
                 let pointer_in_grid_x = if !ctx.memory(|m| m.any_popup_open())
@@ -3227,6 +3359,7 @@ impl TimelineApp {
                 let body_top_y = ui.cursor().top() + header_h;
 
                 let mut builder = TableBuilder::new(ui)
+                    .id_salt(("ostabex_cols", self.layout_epoch))
                     .striped(true)
                     .resizable(true)
                     .vscroll(true)
@@ -3270,13 +3403,17 @@ impl TimelineApp {
                             });
                         });
 
+                        let mut header_col_rects: Vec<(usize, egui::Rect)> =
+                            Vec::with_capacity(active_col_indices.len());
+
                         for (slot_i, &col_idx) in active_col_indices.iter().enumerate() {
                             let col_name = &active_col_names[slot_i];
                             let (used_rect, hdr_resp) = header.col(|ui| {
                                 self.render_column_header(ui, ctx, col_idx, col_name, actions);
                             });
+                            let col_rect = hdr_resp.rect.union(used_rect);
+                            header_col_rects.push((col_idx, col_rect));
                             if let Some(px) = pointer_in_grid_x {
-                                let col_rect = hdr_resp.rect.union(used_rect);
                                 if px >= col_rect.left() && px <= col_rect.right() {
                                     self.hovered_grid_col = Some(col_name.clone());
                                 }
@@ -3284,6 +3421,104 @@ impl TimelineApp {
                         }
 
                         header.col(|_ui| {});
+
+                        if let Some((drag_idx, start_pos)) = self.dragged_col {
+                            let drag_col_name = self
+                                .visible_columns
+                                .get(drag_idx)
+                                .cloned()
+                                .unwrap_or_default();
+                            let cur_pos_opt = ctx
+                                .pointer_interact_pos()
+                                .or_else(|| ctx.pointer_latest_pos());
+                            let any_down = ctx.input(|i| i.pointer.any_down());
+
+                            if let Some(cur_pos) = cur_pos_opt {
+                                let delta_y = start_pos.y - cur_pos.y;
+                                let in_drop_band = cur_pos.y >= grid_full_rect.top() - 35.0
+                                    && cur_pos.y <= body_top_y + 45.0;
+                                let hovered_target = if in_drop_band && !header_col_rects.is_empty()
+                                {
+                                    let first_left = header_col_rects[0].1.left() - 8.0;
+                                    if cur_pos.x >= first_left
+                                        && cur_pos.x <= grid_full_rect.right()
+                                    {
+                                        header_col_rects
+                                            .iter()
+                                            .min_by(|(_, ra), (_, rb)| {
+                                                let dist_a = if cur_pos.x < ra.left() {
+                                                    ra.left() - cur_pos.x
+                                                } else if cur_pos.x > ra.right() {
+                                                    cur_pos.x - ra.right()
+                                                } else {
+                                                    0.0
+                                                };
+                                                let dist_b = if cur_pos.x < rb.left() {
+                                                    rb.left() - cur_pos.x
+                                                } else if cur_pos.x > rb.right() {
+                                                    cur_pos.x - rb.right()
+                                                } else {
+                                                    0.0
+                                                };
+                                                dist_a
+                                                    .partial_cmp(&dist_b)
+                                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                            })
+                                            .map(|(c_idx, _)| *c_idx)
+                                            .filter(|&c_idx| c_idx != drag_idx)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if any_down {
+                                    egui::show_tooltip_at_pointer(
+                                        ctx,
+                                        grid_layer_id,
+                                        egui::Id::new("drag_col_tip"),
+                                        |ui| {
+                                            if delta_y > 35.0 {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(255, 100, 100),
+                                                    format!("Release to Hide '{}'", drag_col_name),
+                                                );
+                                            } else if let Some(target_idx) = hovered_target {
+                                                let target_name = self
+                                                    .visible_columns
+                                                    .get(target_idx)
+                                                    .map(|s| s.as_str())
+                                                    .unwrap_or("");
+                                                ui.colored_label(
+                                                    active_col,
+                                                    format!(
+                                                        "Release to Move '{}' -> '{}'",
+                                                        drag_col_name, target_name
+                                                    ),
+                                                );
+                                            } else {
+                                                ui.label(format!(
+                                                    "Drop onto another column to move '{}' (or drag UP to hide)",
+                                                    drag_col_name
+                                                ));
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    if delta_y > 35.0 {
+                                        actions.col_to_hide = Some(drag_idx);
+                                    } else if let Some(target_idx) = hovered_target {
+                                        actions.col_swap = Some((drag_idx, target_idx));
+                                    }
+                                    self.dragged_col = None;
+                                    ctx.request_repaint();
+                                }
+                            } else if !any_down {
+                                self.dragged_col = None;
+                                ctx.request_repaint();
+                            }
+                        }
                     })
                     .body(|mut body| {
                         // Same-frame zero-latency row selection: process primary click BEFORE `body.rows` calls `row.set_selected`!
@@ -3467,11 +3702,13 @@ impl TimelineApp {
             entry.op = op;
             entry.query = val;
             self.recompute_view();
+            ctx.request_repaint();
             return;
         }
         if let Some(g_val) = actions.context_global {
             self.view_mut().global_search = g_val;
             self.recompute_view();
+            ctx.request_repaint();
             return;
         }
         if actions.tags_mutated {
@@ -3521,6 +3758,7 @@ impl TimelineApp {
         }
         if actions.trigger_recompute {
             self.recompute_view();
+            ctx.request_repaint();
         }
     }
 }
@@ -3531,6 +3769,10 @@ impl TimelineApp {
 
 impl eframe::App for TimelineApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.startup_frames_rendered == 0 {
+            self.apply_theme_and_font(ctx);
+        }
+
         if let Some(path) =
             ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
@@ -3542,13 +3784,13 @@ impl eframe::App for TimelineApp {
         }
 
         let mut style_changed = false;
-        let mut trigger_recompute = self.handle_keyboard_navigation(ctx, &mut style_changed);
+        let trigger_recompute = self.handle_keyboard_navigation(ctx, &mut style_changed);
 
         if let Some(deadline) = self.pending_debounce_until {
             let now = Instant::now();
             if now >= deadline {
                 self.pending_debounce_until = None;
-                trigger_recompute = true;
+                self.recompute_view();
             } else {
                 ctx.request_repaint_after(deadline - now);
             }
@@ -3581,5 +3823,108 @@ impl eframe::App for TimelineApp {
         self.render_main_grid(ctx, &mut actions);
 
         self.apply_ui_actions(ctx, actions);
+
+        if self.startup_frames_rendered == 0 {
+            self.startup_frames_rendered = 1;
+            ctx.request_repaint();
+        } else if self.startup_frames_rendered == 1 {
+            self.startup_frames_rendered = 2;
+            crate::notify_ui_ready();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_app() -> TimelineApp {
+        let ids = Series::new(INTERNAL_ID_COL.into(), &[0u32, 1, 2, 3, 4]).into_column();
+        let hosts = Series::new("Host".into(), &["ws01", "srv01", "ws02", "srv01", "dc01"]).into_column();
+        let actions = Series::new(
+            "Action".into(),
+            &["login", "alert", "logout", "beacon", "audit"],
+        )
+        .into_column();
+        let df = Arc::new(DataFrame::new(vec![ids, hosts, actions]).unwrap());
+
+        let mut app = TimelineApp::default();
+        app.raw_df = Some(Arc::clone(&df));
+        app.all_columns = vec!["Host".to_string(), "Action".to_string()];
+        app.visible_columns = app.all_columns.clone();
+        app.views[0].view_df = Some(df);
+        app
+    }
+
+    #[test]
+    fn test_reset_filters_preserves_and_centers_selected_row() {
+        let mut app = sample_app();
+
+        // Filter to Host == "srv01" (rows with internal IDs 1 and 3 -> filtered indices 0 and 1)
+        let entry = app.view_mut().column_filters.entry("Host".to_string()).or_default();
+        entry.op = FilterOp::Equals;
+        entry.query = "srv01".to_string();
+        app.recompute_view();
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 2);
+
+        // Select filtered row index 1 (which corresponds to unfiltered row index 3: "beacon")
+        app.view_mut().selected_rows.insert(1);
+        app.view_mut().cursor_row = Some(1);
+        app.view_mut().anchor_row = Some(1);
+        app.view_mut().inspector_row = Some(1);
+
+        // Reset filters -> selected row must map to unfiltered index 3 and center scroll on 3
+        app.view_mut().column_filters.clear();
+        app.recompute_view();
+
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 5);
+        assert!(app.view().selected_rows.contains(&3));
+        assert_eq!(app.view().selected_rows.len(), 1);
+        assert_eq!(app.view().cursor_row, Some(3));
+        assert_eq!(app.view().anchor_row, Some(3));
+        assert_eq!(app.view().inspector_row, Some(3));
+        assert_eq!(app.scroll_to_row, Some(3));
+        assert!(!app.reset_vscroll_to_top);
+    }
+
+    #[test]
+    fn test_reset_filters_without_selection_scrolls_to_top() {
+        let mut app = sample_app();
+        app.view_mut().global_search = "beacon".to_string();
+        app.recompute_view();
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 1);
+
+        // No row selected -> resetting filter scrolls to top
+        app.view_mut().global_search.clear();
+        app.recompute_view();
+
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 5);
+        assert!(app.view().selected_rows.is_empty());
+        assert_eq!(app.scroll_to_row, None);
+        assert!(app.reset_vscroll_to_top);
+    }
+
+    #[test]
+    fn test_col_swap_bidirectional() {
+        let ctx = egui::Context::default();
+        let mut app = TimelineApp::default();
+        app.visible_columns = vec![
+            "ColA".to_string(),
+            "ColB".to_string(),
+            "ColC".to_string(),
+            "ColD".to_string(),
+        ];
+
+        // Left-to-right: move ColA (0) onto ColC (2)
+        let mut act = UiActions::default();
+        act.col_swap = Some((0, 2));
+        app.apply_ui_actions(&ctx, act);
+        assert_eq!(app.visible_columns, vec!["ColB", "ColC", "ColA", "ColD"]);
+
+        // Right-to-left: move ColD (3) onto ColC (1)
+        let mut act2 = UiActions::default();
+        act2.col_swap = Some((3, 1));
+        app.apply_ui_actions(&ctx, act2);
+        assert_eq!(app.visible_columns, vec!["ColB", "ColD", "ColC", "ColA"]);
     }
 }
