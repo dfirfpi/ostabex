@@ -3,7 +3,7 @@ DIST_DIR := dist
 WIN_TARGET := x86_64-pc-windows-gnu
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all audit linux windows dist setup-cross clean
+.PHONY: all audit test linux windows dist setup-cross clean
 
 all: dist
 
@@ -16,17 +16,22 @@ audit: Cargo.lock
 	@echo "🔍 Checking Cargo.lock for vulnerabilities..."
 	cargo audit
 
+test: Cargo.lock
+	@echo "🧪 Running unit & headless UI regression tests..."
+	cargo test --locked
+
 setup-cross:
 	rustup target add $(WIN_TARGET)
 
-linux: audit
+linux: audit test
 	RUSTFLAGS="-C strip=symbols" cargo auditable build --release --locked
 
-windows: audit
+windows: audit test
 	RUSTFLAGS="-C strip=symbols" cargo auditable build --release --locked --target $(WIN_TARGET)
 
 dist: linux windows
 	@mkdir -p $(DIST_DIR)
+	@rm -f $(DIST_DIR)/$(APP_NAME)-linux-x86_64 $(DIST_DIR)/$(APP_NAME)-windows-x86_64.exe
 	@cp target/release/$(APP_NAME) $(DIST_DIR)/$(APP_NAME)-linux-x86_64
 	@cp target/$(WIN_TARGET)/release/$(APP_NAME).exe $(DIST_DIR)/$(APP_NAME)-windows-x86_64.exe
 	@echo "🔍 Verifying embedded binary audit data..."

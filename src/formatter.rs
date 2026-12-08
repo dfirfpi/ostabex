@@ -1,6 +1,6 @@
-use crate::types::{get_cell_cow, TsDateOrder};
+use crate::engine::{DataTable, StringColumn};
+use crate::types::TsDateOrder;
 use eframe::egui::{text::LayoutJob, Color32, FontId, TextFormat};
-use polars_core::prelude::DataFrame;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 
@@ -26,12 +26,23 @@ pub fn detect_schema(cols: &[String], is_jsonl: bool) -> String {
 
 /// Parses a single JSONL line into top-level `(key, value)` string pairs without external JSON crates.
 pub fn parse_flat_json_object_line(line: &str) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
+    let mut pool = Vec::new();
+    let count = parse_flat_json_object_line_into(line, &mut pool).len();
+    pool.truncate(count);
+    pool
+}
+
+/// Zero-churn JSONL line parser that reuses existing `(String, String)` capacities inside `pool`.
+pub fn parse_flat_json_object_line_into<'a>(
+    line: &str,
+    pool: &'a mut Vec<(String, String)>,
+) -> &'a [(String, String)] {
     let trimmed = line.trim();
     let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return pairs;
+        return &pool[..0];
     };
 
+    let mut used = 0usize;
     let mut chars = inner.char_indices().peekable();
 
     while let Some((_idx, c)) = chars.next() {
@@ -42,16 +53,22 @@ pub fn parse_flat_json_object_line(line: &str) -> Vec<(String, String)> {
             break;
         }
 
-        let mut key = String::new();
+        if used >= pool.len() {
+            pool.push((String::with_capacity(32), String::with_capacity(64)));
+        }
+        let (key_buf, val_buf) = &mut pool[used];
+        key_buf.clear();
+        val_buf.clear();
+
         while let Some((_, kc)) = chars.next() {
             if kc == '\\' {
                 if let Some((_, esc)) = chars.next() {
-                    key.push(esc);
+                    key_buf.push(esc);
                 }
             } else if kc == '"' {
                 break;
             } else {
-                key.push(kc);
+                key_buf.push(kc);
             }
         }
 
@@ -77,32 +94,30 @@ pub fn parse_flat_json_object_line(line: &str) -> Vec<(String, String)> {
         let Some(&(val_start, first_vc)) = chars.peek() else {
             break;
         };
-        let val_str = if first_vc == '"' {
+        if first_vc == '"' {
             chars.next();
-            let mut s_val = String::new();
             while let Some((_, vc)) = chars.next() {
                 if vc == '\\' {
                     if let Some((_, esc)) = chars.next() {
                         match esc {
-                            'n' => s_val.push('\n'),
+                            'n' => val_buf.push('\n'),
                             'r' => {}
-                            't' => s_val.push('\t'),
-                            '"' => s_val.push('"'),
-                            '\\' => s_val.push('\\'),
-                            '/' => s_val.push('/'),
+                            't' => val_buf.push('\t'),
+                            '"' => val_buf.push('"'),
+                            '\\' => val_buf.push('\\'),
+                            '/' => val_buf.push('/'),
                             other => {
-                                s_val.push('\\');
-                                s_val.push(other);
+                                val_buf.push('\\');
+                                val_buf.push(other);
                             }
                         }
                     }
                 } else if vc == '"' {
                     break;
                 } else {
-                    s_val.push(vc);
+                    val_buf.push(vc);
                 }
             }
-            s_val
         } else if first_vc == '{' || first_vc == '[' {
             let mut depth = 0usize;
             let mut in_str = false;
@@ -129,9 +144,7 @@ pub fn parse_flat_json_object_line(line: &str) -> Vec<(String, String)> {
                     }
                 }
             }
-            inner[val_start..end_byte.min(inner.len())]
-                .trim()
-                .to_string()
+            val_buf.push_str(inner[val_start..end_byte.min(inner.len())].trim());
         } else {
             let mut end_byte = inner.len();
             while let Some(&(b_idx, bc)) = chars.peek() {
@@ -142,17 +155,15 @@ pub fn parse_flat_json_object_line(line: &str) -> Vec<(String, String)> {
                 chars.next();
             }
             let raw_prim = inner[val_start..end_byte.min(inner.len())].trim();
-            if raw_prim == "null" {
-                String::new()
-            } else {
-                raw_prim.to_string()
+            if raw_prim != "null" {
+                val_buf.push_str(raw_prim);
             }
-        };
+        }
 
-        pairs.push((key, val_str));
+        used += 1;
     }
 
-    pairs
+    &pool[..used]
 }
 
 /// Zero-crate Arabic Contextual Shaper + BiDi Visual Orderer + Forensic RTLO Detector
@@ -311,7 +322,7 @@ fn shape_arabic_chars(chars: &[char]) -> Vec<char> {
 
 /// Samples rows to detect `[TS]` columns (ISO, `DD/MM/YYYY, HH:MM:SS.SSS`, `MM/DD/YYYY`, `DD.MM.YYYY`, and Unix epochs)
 /// and disambiguates `DD/MM/YYYY` vs `MM/DD/YYYY` across up to 2,000 stride-sampled rows.
-pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashMap<String, TsDateOrder> {
+pub fn detect_timestamp_columns(df: &DataTable, cols: &[String]) -> HashMap<String, TsDateOrder> {
     let mut ts_cols = HashMap::new();
     let total_height = df.height();
     let sample_limit = total_height.min(30);
@@ -333,7 +344,7 @@ pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashMap<Stri
             || lower_name.contains("born")
             || lower_name.contains("seen");
 
-        let Ok(series) = df.column(col_name) else {
+        let Some(series) = df.column(col_name) else {
             continue;
         };
         let mut non_empty = 0usize;
@@ -341,25 +352,23 @@ pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashMap<Stri
         let mut saw_year_last = false;
 
         for i in 0..sample_limit {
-            if let Some(val_cow) = get_cell_cow(series, i) {
-                let clean = val_cow.trim();
-                if clean.is_empty()
-                    || clean.eq_ignore_ascii_case("null")
-                    || clean.eq_ignore_ascii_case("n/a")
-                {
-                    continue;
+            let clean = series.get(i).trim();
+            if clean.is_empty()
+                || clean.eq_ignore_ascii_case("null")
+                || clean.eq_ignore_ascii_case("n/a")
+            {
+                continue;
+            }
+            non_empty += 1;
+            if let Some(parsed) =
+                parse_flexible_datetime(clean, true).or_else(|| parse_flexible_datetime(clean, false))
+            {
+                valid_ts += 1;
+                if parsed.is_year_last {
+                    saw_year_last = true;
                 }
-                non_empty += 1;
-                if let Some(parsed) = parse_flexible_datetime(clean, true)
-                    .or_else(|| parse_flexible_datetime(clean, false))
-                {
-                    valid_ts += 1;
-                    if parsed.is_year_last {
-                        saw_year_last = true;
-                    }
-                } else if parse_epoch_timestamp(clean, name_hint).is_some() {
-                    valid_ts += 1;
-                }
+            } else if parse_epoch_timestamp(clean, name_hint).is_some() {
+                valid_ts += 1;
             }
         }
 
@@ -379,10 +388,7 @@ pub fn detect_timestamp_columns(df: &DataFrame, cols: &[String]) -> HashMap<Stri
 }
 
 /// Stride-scans up to 2,000 rows across `series` to disambiguate `DD/MM/YYYY` vs `MM/DD/YYYY`.
-fn infer_year_last_date_order(
-    series: &polars_core::prelude::Column,
-    total_height: usize,
-) -> TsDateOrder {
+fn infer_year_last_date_order(series: &StringColumn, total_height: usize) -> TsDateOrder {
     let step = (total_height / 2000).max(1);
     let mut dmy_evidence = 0usize;
     let mut mdy_evidence = 0usize;
@@ -390,20 +396,18 @@ fn infer_year_last_date_order(
 
     let mut idx = 0usize;
     while idx < total_height {
-        if let Some(val_cow) = get_cell_cow(series, idx) {
-            let clean = val_cow.trim();
-            if let Some(p) = parse_flexible_datetime(clean, true)
-                .or_else(|| parse_flexible_datetime(clean, false))
-            {
-                if p.is_year_last {
-                    if p.first_num > 12 && p.second_num <= 12 {
-                        dmy_evidence += 1;
-                    } else if p.second_num > 12 && p.first_num <= 12 {
-                        mdy_evidence += 1;
-                    }
-                    if p.had_ampm {
-                        ampm_evidence += 1;
-                    }
+        let clean = series.get(idx).trim();
+        if let Some(p) =
+            parse_flexible_datetime(clean, true).or_else(|| parse_flexible_datetime(clean, false))
+        {
+            if p.is_year_last {
+                if p.first_num > 12 && p.second_num <= 12 {
+                    dmy_evidence += 1;
+                } else if p.second_num > 12 && p.first_num <= 12 {
+                    mdy_evidence += 1;
+                }
+                if p.had_ampm {
+                    ampm_evidence += 1;
                 }
             }
         }
@@ -423,7 +427,7 @@ fn infer_year_last_date_order(
 
 /// Samples up to 30 rows to detect numeric columns (`[#]`) for on-the-fly numerical sorting.
 pub fn detect_numeric_columns(
-    df: &DataFrame,
+    df: &DataTable,
     cols: &[String],
     ts_cols: &HashMap<String, TsDateOrder>,
 ) -> HashSet<String> {
@@ -437,32 +441,25 @@ pub fn detect_numeric_columns(
         if ts_cols.contains_key(col_name) {
             continue;
         }
-        let Ok(series) = df.column(col_name) else {
+        let Some(series) = df.column(col_name) else {
             continue;
         };
-
-        if series.dtype().is_numeric() {
-            num_cols.insert(col_name.clone());
-            continue;
-        }
 
         let mut non_empty = 0usize;
         let mut valid_num = 0usize;
 
         for i in 0..sample_limit {
-            if let Some(val_cow) = get_cell_cow(series, i) {
-                let clean = val_cow.trim();
-                if clean.is_empty()
-                    || clean.eq_ignore_ascii_case("null")
-                    || clean.eq_ignore_ascii_case("n/a")
-                    || clean == "-"
-                {
-                    continue;
-                }
-                non_empty += 1;
-                if clean.parse::<f64>().is_ok() {
-                    valid_num += 1;
-                }
+            let clean = series.get(i).trim();
+            if clean.is_empty()
+                || clean.eq_ignore_ascii_case("null")
+                || clean.eq_ignore_ascii_case("n/a")
+                || clean == "-"
+            {
+                continue;
+            }
+            non_empty += 1;
+            if clean.parse::<f64>().is_ok() {
+                valid_num += 1;
             }
         }
 
@@ -1264,6 +1261,8 @@ fn pretty_print_dfir_inner(raw: &str) -> Result<String, String> {
 
     let looks_like_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || trimmed.starts_with("{\"")
+        || trimmed.starts_with("[{")
         || (trimmed.starts_with('"') && trimmed.contains("\":{"))
         || (trimmed.contains("\":\"") && (trimmed.contains('{') || trimmed.contains('[')));
 
@@ -1584,7 +1583,6 @@ fn format_xml_like_checked(input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polars_core::prelude::{NamedFrom, Series};
 
     #[test]
     fn test_flexible_locale_and_comma_timestamps() {
@@ -1616,22 +1614,34 @@ mod tests {
         );
 
         // Column-wide DMY vs MDY disambiguation
-        let dmy_df = DataFrame::new(vec![Series::new(
-            "Time".into(),
-            &["01/12/2025, 19:48:20.000", "18/12/2025, 08:00:00.000"],
-        )
-        .into()])
-        .unwrap();
+        let mut dmy_col = StringColumn::with_capacity("Time", 2, 64);
+        dmy_col.push("01/12/2025, 19:48:20.000");
+        dmy_col.push("18/12/2025, 08:00:00.000");
+        let dmy_df = DataTable::new(vec![dmy_col]).unwrap();
         let dmy_cols = detect_timestamp_columns(&dmy_df, &["Time".to_string()]);
         assert_eq!(dmy_cols.get("Time"), Some(&TsDateOrder::DayFirst));
 
-        let mdy_df = DataFrame::new(vec![Series::new(
-            "Time".into(),
-            &["12/01/2025, 19:48:20.000", "12/18/2025, 08:00:00.000"],
-        )
-        .into()])
-        .unwrap();
+        let mut mdy_col = StringColumn::with_capacity("Time", 2, 64);
+        mdy_col.push("12/01/2025, 19:48:20.000");
+        mdy_col.push("12/18/2025, 08:00:00.000");
+        let mdy_df = DataTable::new(vec![mdy_col]).unwrap();
         let mdy_cols = detect_timestamp_columns(&mdy_df, &["Time".to_string()]);
         assert_eq!(mdy_cols.get("Time"), Some(&TsDateOrder::MonthFirst));
+    }
+
+    #[test]
+    fn test_rtlo_detection_and_exception_safe_pretty_printer() {
+        // RTLO spoofing marker U+202E must expand to visible `[RTLO!]`
+        let spoofed = "invoice_\u{202E}fdp.exe";
+        let shaped = shape_bidi_and_rtlo(spoofed);
+        assert!(shaped.contains("[RTLO!]"));
+
+        // Valid JSON object pretty-prints to multiline indented JSON
+        let pretty_json = try_pretty_print_dfir("{\"EventID\":4688,\"Process\":\"cmd.exe\"}").unwrap();
+        assert!(pretty_json.contains('\n'));
+        assert!(pretty_json.contains("\"EventID\""));
+
+        // Malformed / truncated JSON returns `Err` cleanly without panicking
+        assert!(try_pretty_print_dfir("{\"EventID\":4688,\"unclosed\":[1,2").is_err());
     }
 }

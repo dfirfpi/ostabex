@@ -179,19 +179,51 @@ pub fn split_cfg_items(s: &str) -> Vec<String> {
     items
 }
 
-/// Validates that a line from `.ostabex_views.cfg` has the expected 5-part plain-text schema.
-pub fn is_valid_views_cfg_line(line: &str) -> bool {
+/// Splits a `.ostabex_views.cfg` line on unescaped `|` delimiters into its 5 schema fields.
+pub fn split_views_cfg_fields(line: &str) -> Option<[&str; 5]> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return false;
+        return None;
     }
     if trimmed.bytes().any(|b| b < 0x20 && b != b'\t' && b != 0x1f) {
-        return false;
+        return None;
     }
-    let parts: Vec<&str> = trimmed.splitn(5, '|').collect();
-    if parts.len() != 5 {
-        return false;
+    let bytes = trimmed.as_bytes();
+    let mut splits = [0usize; 4];
+    let mut split_count = 0usize;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'|' {
+            if split_count >= 4 {
+                return None;
+            }
+            splits[split_count] = idx;
+            split_count += 1;
+        }
     }
+    if escaped || split_count != 4 {
+        return None;
+    }
+    Some([
+        &trimmed[..splits[0]],
+        &trimmed[splits[0] + 1..splits[1]],
+        &trimmed[splits[1] + 1..splits[2]],
+        &trimmed[splits[2] + 1..splits[3]],
+        &trimmed[splits[3] + 1..],
+    ])
+}
+
+/// Validates that a line from `.ostabex_views.cfg` has the expected 5-part plain-text schema.
+pub fn is_valid_views_cfg_line(line: &str) -> bool {
+    let Some(parts) = split_views_cfg_fields(line) else {
+        return false;
+    };
     let Some((hash_hex, count_str)) = parts[0].split_once('_') else {
         return false;
     };
@@ -202,4 +234,61 @@ pub fn is_valid_views_cfg_line(line: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_tag_comment_escaping_truncation_and_bounds_safety() {
+        let multiline = "Line 1\\path\nLine 2\r\nLine 3";
+        let escaped = escape_tag_comment_single_line(multiline);
+        assert!(!escaped.contains('\n') && !escaped.contains('\r'));
+        assert_eq!(
+            unescape_tag_comment_single_line(&escaped),
+            "Line 1\\path\nLine 2\nLine 3"
+        );
+
+        let overlong = "a".repeat(700);
+        assert_eq!(
+            truncate_tag_comment(&overlong).chars().count(),
+            MAX_TAG_COMMENT_CHARS
+        );
+
+        let tag_file = std::env::temp_dir().join("ostabex_test_tags_bounds.ostabex_tags");
+        {
+            let mut f = File::create(&tag_file).unwrap();
+            writeln!(f, "0|Initial event").unwrap();
+            writeln!(f, "4|Suspicious child process").unwrap();
+        }
+        let ok_map = parse_and_validate_tags_file(&tag_file, 5).unwrap();
+        assert_eq!(ok_map.len(), 2);
+        assert_eq!(
+            ok_map.get(&4).map(|s| s.as_str()),
+            Some("Suspicious child process")
+        );
+
+        // Out-of-bounds safety check when total_rows <= 4
+        assert!(parse_and_validate_tags_file(&tag_file, 4).is_err());
+        let _ = std::fs::remove_file(&tag_file);
+    }
+
+    #[test]
+    fn test_views_cfg_escaping_and_validation() {
+        let cols = vec![
+            "Time;Stamp".to_string(),
+            "Col|Pipe".to_string(),
+            "Back\\Slash".to_string(),
+        ];
+        let sig = compute_header_signature(&cols);
+        let escaped: Vec<String> = cols.iter().map(|c| escape_cfg_item(c)).collect();
+        let joined = escaped.join(";");
+        assert_eq!(split_cfg_items(&joined), cols);
+
+        let line = format!("{}|{}||Time\\;Stamp:185.0|1", sig, joined);
+        assert!(is_valid_views_cfg_line(&line));
+        assert!(!is_valid_views_cfg_line("corrupt_line_without_pipes"));
+    }
 }

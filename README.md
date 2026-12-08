@@ -2,7 +2,7 @@
 
 **`ostabex`** (**O**pen **S**ource **TAB**ular **EX**plorer) is a high-performance, native Linux and Windows desktop DFIR timeline explorer for **CSV, TSV, and JSONL (`.jsonl` / `.ndjson`)** files.
 
-Built in 100% safe **Rust** using **`eframe` / `egui`** (OpenGL on Linux, DirectX 12 + `mimalloc` on Windows) and **`Polars`** (`LazyFrame`), `ostabex` slices through large forensic timelines (`MFTECmd`, `EvtxECmd`, `PECmd`, `Hayabusa`, `Chainsaw`, `Velociraptor`, and `Plaso`) at 60 FPS (well...).
+Built in 100% safe **Rust** using **`eframe` / `egui` 0.38** (OpenGL on Linux/macOS, DirectX 12 on Windows) and a custom **zero-copy contiguous columnar engine** (`csv` + `rayon` + `regex` + `ahash`), `ostabex` slices through large forensic timelines (`MFTECmd`, `EvtxECmd`, `PECmd`, `Hayabusa`, `Chainsaw`, `Velociraptor`, and `Plaso`) with minimal RAM and fast parallel execution.
 
 ---
 
@@ -37,11 +37,11 @@ ostabex [OPTIONS] [FILE]
 | Flag / Option | Description |
 |---|---|
 | `[FILE]` | Optional CSV, TSV, or JSONL (`.jsonl` / `.ndjson`) timeline file to open on startup. |
-| `--check` | Run startup pre-flight self-checks (environment, procedural icon, GPU adapters/devices, and system `.ttf` fonts) and exit. |
+| `--check` | Run startup pre-flight self-checks (environment, procedural icon, GPU adapters/devices, and system `.ttf`/`.ttc`/`.otf` fonts) and exit. |
 | `--diag` | Print verbose stage-by-stage startup diagnostics to the terminal and write a trace to `ostabex_diag.log` in the OS temp folder (`%TEMP%\ostabex_diag.log` on Windows, `/tmp/ostabex_diag.log` on Linux/macOS) while launching the UI. |
 | `--renderer <MODE>` | Select graphics backend on Windows (`auto`, `dx12`, `warp`, `glow`, or `vulkan`; can also be set via `OSTABEX_RENDERER=<MODE>`). Default `auto` probes native DirectX 12 first and automatically falls back through `warp` (CPU software DX12) and `glow` (OpenGL) if the GPU driver fails. |
 | `--software` | Shorthand alias for `--renderer warp` (forces CPU software rendering on Windows). |
-| `--safe-fonts` | Skip scanning system `.ttf` fallback fonts and use built-in fonts only. |
+| `--safe-fonts` | Skip scanning system fallback fonts and use built-in fonts only. |
 | `-h`, `--help` | Print command-line help and exit. |
 | `-V`, `--version` | Print version and exit. |
 
@@ -49,9 +49,10 @@ On Windows, launching `ostabex` from `cmd.exe` or `PowerShell` automatically att
 
 ---
 
-## Building (`Makefile`)
+## Building & Testing (`Makefile`)
 
 | Command | Description |
 |---|---|
+| `make test` | Runs the unit and headless UI regression test suite (`cargo test --locked`) |
 | `make setup-cross` | Adds `x86_64-pc-windows-gnu` target to `rustup` |
-| `make` *(or `make dist`)* | Builds stripped Linux (`dist/ostabex-linux-x86_64`) and Windows (`dist/ostabex-windows-x86_64.exe`) binaries |
+| `make` *(or `make dist`)* | Runs `cargo audit` and `cargo test --locked`, then builds stripped Linux (`dist/ostabex-linux-x86_64`) and Windows (`dist/ostabex-windows-x86_64.exe`) binaries |

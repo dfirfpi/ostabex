@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod engine;
 mod formatter;
 mod icon;
 mod loader;
@@ -9,6 +10,8 @@ mod types;
 
 use app::TimelineApp;
 use eframe::egui;
+#[cfg(windows)]
+use eframe::wgpu;
 use icon::generate_ninjago_dfir_icon;
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,10 +19,6 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use types::{APP_NAME, APP_VERSION, DEFAULT_FONT_SIZE};
-
-#[cfg(windows)]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // ============================================================================
 // STARTUP STAGE TRACKING, CONSOLE ATTACHMENT & CRASH / TRY-CATCH REPORTING
@@ -538,22 +537,26 @@ fn probe_wgpu_backend(
     run_quiet_probe(|| {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
-        let adapter_opt = poll_future_with_timeout(
+        let adapter_res = poll_future_with_timeout(
             instance.request_adapter(&wgpu::RequestAdapterOptions {
                 // `PowerPreference::None` selects DXGI's primary desktop display adapter on multi-GPU laptops.
                 power_preference: wgpu::PowerPreference::None,
                 force_fallback_adapter,
                 compatible_surface: None,
+                apply_limit_buckets: false,
             }),
             std::time::Duration::from_secs(3),
-        )
-        .flatten();
+        );
 
-        let Some(adapter) = adapter_opt else {
-            return Err("No compatible graphics adapter returned by driver".to_string());
+        let adapter = match adapter_res {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => {
+                return Err(format!("No compatible graphics adapter returned by driver: {}", e));
+            }
+            None => return Err("Graphics adapter enumeration timed out (>3s)".to_string()),
         };
 
         let info = adapter.get_info();
@@ -563,15 +566,14 @@ fn probe_wgpu_backend(
         let max_tex_2d = limits.max_texture_dimension_2d;
 
         let dev_res = poll_future_with_timeout(
-            adapter.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("ostabex_preflight_probe"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: limits,
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
-                },
-                None,
-            ),
+            adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ostabex_preflight_probe"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                trace: wgpu::Trace::Off,
+            }),
             std::time::Duration::from_secs(3),
         );
 
@@ -598,39 +600,47 @@ fn make_wgpu_native_options(
     backends: wgpu::Backends,
     force_fallback_adapter: bool,
 ) -> eframe::NativeOptions {
-    use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration};
+    use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     use std::sync::Arc;
 
+    let mut create_new = WgpuSetupCreateNew::without_display_handle();
+    create_new.instance_descriptor.backends = backends;
+    create_new.power_preference = wgpu::PowerPreference::None;
+    if force_fallback_adapter {
+        create_new.native_adapter_selector = Some(Arc::new(|adapters, _surface| {
+            adapters
+                .iter()
+                .find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
+                .or_else(|| adapters.first())
+                .cloned()
+                .ok_or_else(|| "No WARP/CPU fallback adapter available".to_string())
+        }));
+    }
+    create_new.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ostabex_wgpu_device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+            .using_resolution(adapter.limits())
+            .using_alignment(adapter.limits()),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        trace: wgpu::Trace::Off,
+    });
+
     let wgpu_options = WgpuConfiguration {
-        supported_backends: backends,
-        power_preference: wgpu::PowerPreference::None,
-        device_descriptor: Arc::new(|adapter| wgpu::DeviceDescriptor {
-            label: Some("ostabex_wgpu_device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                .using_resolution(adapter.limits())
-                .using_alignment(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-        }),
-        on_surface_error: Arc::new(|err| {
-            if err == wgpu::SurfaceError::OutOfMemory {
+        wgpu_setup: WgpuSetup::CreateNew(create_new),
+        on_surface_status: Arc::new(|status| match status {
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 SurfaceErrorAction::RecreateSurface
-            } else {
-                SurfaceErrorAction::SkipFrame
             }
+            _ => SurfaceErrorAction::SkipFrame,
         }),
         ..Default::default()
     };
 
     eframe::NativeOptions {
         viewport,
-        vsync: true,
         renderer: eframe::Renderer::Wgpu,
-        hardware_acceleration: if force_fallback_adapter {
-            eframe::HardwareAcceleration::Off
-        } else {
-            eframe::HardwareAcceleration::Preferred
-        },
         wgpu_options,
         ..Default::default()
     }
@@ -646,9 +656,7 @@ fn build_native_options(
     let make_glow = |vp: egui::ViewportBuilder, reason: &str| {
         let opts = eframe::NativeOptions {
             viewport: vp,
-            vsync: true,
             renderer: eframe::Renderer::Glow,
-            hardware_acceleration: eframe::HardwareAcceleration::Preferred,
             ..Default::default()
         };
         (opts, format!("Windows Glow OpenGL ({})", reason))
@@ -742,9 +750,7 @@ fn build_native_options(
 ) -> (eframe::NativeOptions, String) {
     let opts = eframe::NativeOptions {
         viewport,
-        vsync: true,
         renderer: eframe::Renderer::Glow,
-        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         ..Default::default()
     };
     let os_label = if cfg!(target_os = "macos") {
@@ -815,22 +821,23 @@ fn run_preflight_checks_only(cfg: &CliConfig) -> ExitCode {
         console_println("[PASS] Glow OpenGL backend compiled and ready.");
     }
 
-    // Check 4: System .ttf font validation
-    let win_fonts = [
+    // Check 4: System .ttf / .ttc / .otf font validation
+    let check_fonts = [
         "C:\\Windows\\Fonts\\tahoma.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\kaiu.ttf",
         "C:\\Windows\\Fonts\\malgun.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
     ];
-    for fp in win_fonts {
+    for fp in check_fonts {
         let pb = PathBuf::from(fp);
         if pb.exists() {
             match std::fs::read(&pb) {
                 Ok(bytes) => {
-                    if TimelineApp::is_valid_truetype_sfnt(&bytes) {
+                    if TimelineApp::is_valid_scalable_font(&bytes) {
                         console_println(&format!(
                             "[PASS] Font verified: '{}' ({} KB)",
                             pb.display(),
@@ -838,7 +845,7 @@ fn run_preflight_checks_only(cfg: &CliConfig) -> ExitCode {
                         ));
                     } else {
                         console_println(&format!(
-                            "[WARN] Font skipped (not a valid single-face TrueType sfnt): '{}'",
+                            "[WARN] Font skipped (not a valid scalable .ttf/.ttc/.otf): '{}'",
                             pb.display()
                         ));
                     }

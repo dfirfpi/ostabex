@@ -1,9 +1,7 @@
+use crate::engine::{DataTable, StringColumn};
 use crate::formatter;
-use crate::types::{DetectedFileFormat, INTERNAL_ID_COL};
-use polars_core::prelude::{Column as PolarsColumn, DataFrame, NamedFrom, Series};
-use polars_io::csv::read::{CsvParseOptions, CsvReadOptions};
-use polars_io::SerReader;
-use std::collections::HashMap;
+use crate::types::DetectedFileFormat;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -400,16 +398,18 @@ pub fn detect_and_validate_file_format(path: &PathBuf) -> Result<DetectedFileFor
 }
 
 /// Zero-Crate, Schema-Drift-Proof Streaming JSONL (`.jsonl` / `.ndjson`) Reader.
-/// Reuses a single byte buffer with lossy UTF-8 decoding so stray non-UTF8 bytes never abort loading.
-pub fn parse_jsonl_to_dataframe(path: &PathBuf) -> Result<DataFrame, String> {
+/// Appends directly into contiguous `StringColumn` buffers with lossy UTF-8 decoding.
+pub fn parse_jsonl_to_table(path: &PathBuf) -> Result<DataTable, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open JSONL file: {}", e))?;
+    let file_bytes = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let est_rows = (file_bytes / 192).max(64);
     let mut reader = BufReader::with_capacity(256 * 1024, file);
 
-    let mut col_names: Vec<String> = Vec::new();
     let mut col_lookup: HashMap<String, usize> = HashMap::new();
-    let mut columns_data: Vec<Vec<String>> = Vec::new();
+    let mut columns: Vec<StringColumn> = Vec::new();
     let mut num_rows: usize = 0;
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut pair_pool: Vec<(String, String)> = Vec::with_capacity(32);
 
     loop {
         raw_buf.clear();
@@ -425,73 +425,140 @@ pub fn parse_jsonl_to_dataframe(path: &PathBuf) -> Result<DataFrame, String> {
             continue;
         }
 
-        let pairs = formatter::parse_flat_json_object_line(trimmed);
+        let pairs = formatter::parse_flat_json_object_line_into(trimmed, &mut pair_pool);
         if pairs.is_empty() {
             continue;
         }
 
-        for col_vec in &mut columns_data {
-            col_vec.push(String::new());
+        for col in &mut columns {
+            col.push_empty();
         }
 
+        let est_col_bytes = (file_bytes / pairs.len().max(8)).min(16 * 1024 * 1024);
         for (k, v) in pairs {
-            let col_idx = match col_lookup.get(&k) {
-                Some(&idx) => idx,
-                None => {
-                    let new_idx = col_names.len();
-                    col_names.push(k.clone());
-                    col_lookup.insert(k, new_idx);
-                    let mut new_col = vec![String::new(); num_rows + 1];
-                    new_col[num_rows] = v;
-                    columns_data.push(new_col);
-                    continue;
-                }
-            };
-            columns_data[col_idx][num_rows] = v;
+            if let Some(&idx) = col_lookup.get(k.as_str()) {
+                columns[idx].set_last(v);
+            } else {
+                let new_idx = columns.len();
+                let mut new_col = if num_rows == 0 {
+                    StringColumn::with_capacity(k.as_str(), est_rows, est_col_bytes)
+                } else {
+                    StringColumn::with_leading_empty(k.as_str(), num_rows)
+                };
+                new_col.push(v);
+                col_lookup.insert(k.clone(), new_idx);
+                columns.push(new_col);
+            }
         }
 
         num_rows += 1;
     }
 
-    if num_rows == 0 || col_names.is_empty() {
+    if num_rows == 0 || columns.is_empty() {
         return Err("No valid JSON objects found in JSONL file.".to_string());
     }
 
-    let mut series_vec: Vec<PolarsColumn> = Vec::with_capacity(col_names.len() + 1);
-    let row_ids: Vec<u32> = (0..num_rows as u32).collect();
-    series_vec.push(Series::new(INTERNAL_ID_COL.into(), row_ids).into());
-
-    for (col_name, col_vals) in col_names.into_iter().zip(columns_data.into_iter()) {
-        series_vec.push(Series::new(col_name.into(), col_vals).into());
-    }
-
-    DataFrame::new(series_vec).map_err(|e| format!("Failed to build DataFrame from JSONL: {}", e))
+    DataTable::new(columns)
 }
 
-/// Loads a validated JSONL or CSV/TSV file into a Polars DataFrame with the internal row index column.
-pub fn load_dataframe_from_path(
-    path: &PathBuf,
-    fmt: DetectedFileFormat,
-) -> Result<DataFrame, String> {
-    match fmt {
-        DetectedFileFormat::Jsonl => parse_jsonl_to_dataframe(path),
-        DetectedFileFormat::Delimited(sep) => {
-            let parse_opts = CsvParseOptions::default()
-                .with_separator(sep)
-                .with_truncate_ragged_lines(true);
-            CsvReadOptions::default()
-                .with_parse_options(parse_opts)
-                .with_infer_schema_length(Some(0))
-                .with_ignore_errors(true)
-                .with_rechunk(false)
-                .with_row_index(Some(polars_io::RowIndex {
-                    name: INTERNAL_ID_COL.into(),
-                    offset: 0,
-                }))
-                .try_into_reader_with_file_path(Some(path.clone()))
-                .and_then(|r| r.finish())
-                .map_err(|e| e.to_string())
+/// Deduplicates empty or repeated CSV/TSV column header names so every column has a unique identifier.
+fn normalize_unique_headers(raw_headers: &csv::ByteRecord) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_headers.len());
+    let mut names: Vec<String> = Vec::with_capacity(raw_headers.len());
+
+    for (idx, field) in raw_headers.iter().enumerate() {
+        let decoded = String::from_utf8_lossy(field);
+        let stripped = if idx == 0 {
+            decoded.strip_prefix('\u{feff}').unwrap_or(&decoded)
+        } else {
+            &decoded
+        };
+        let base = stripped.trim();
+        let candidate = if base.is_empty() {
+            format!("column_{}", idx + 1)
+        } else {
+            base.to_string()
+        };
+
+        if seen.insert(candidate.clone()) {
+            names.push(candidate);
+        } else {
+            let mut suffix = 0usize;
+            loop {
+                let dedup = format!("{}_duplicated_{}", candidate, suffix);
+                if seen.insert(dedup.clone()) {
+                    names.push(dedup);
+                    break;
+                }
+                suffix += 1;
+            }
         }
+    }
+    names
+}
+
+/// Streams a delimited CSV/TSV/pipe/semicolon file directly into contiguous `StringColumn` arenas,
+/// preserving exact lossless string text (no scientific-notation float coercion) and tolerating ragged rows.
+pub fn parse_delimited_to_table(path: &PathBuf, sep: u8) -> Result<DataTable, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open delimited file: {}", e))?;
+    let file_bytes = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let buf_reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(sep)
+        .flexible(true)
+        .has_headers(true)
+        .from_reader(buf_reader);
+
+    let raw_headers = rdr
+        .byte_headers()
+        .map_err(|e| format!("Failed to read CSV header: {}", e))?;
+    let col_names = normalize_unique_headers(raw_headers);
+    let num_cols = col_names.len();
+    if num_cols == 0 {
+        return Err("Delimited file contains no columns.".to_string());
+    }
+
+    let est_rows = (file_bytes / 96).max(64);
+    let est_col_bytes = (file_bytes / num_cols.max(1)).min(32 * 1024 * 1024);
+    let mut columns: Vec<StringColumn> = col_names
+        .into_iter()
+        .map(|name| StringColumn::with_capacity(name, est_rows, est_col_bytes))
+        .collect();
+
+    let mut record = csv::ByteRecord::new();
+    loop {
+        match rdr.read_byte_record(&mut record) {
+            Ok(true) => {
+                for (col_i, col_buf) in columns.iter_mut().enumerate() {
+                    if let Some(raw_bytes) = record.get(col_i) {
+                        if raw_bytes.is_empty() {
+                            col_buf.push_empty();
+                        } else if let Ok(valid_s) = std::str::from_utf8(raw_bytes) {
+                            col_buf.push(valid_s);
+                        } else {
+                            let lossy = String::from_utf8_lossy(raw_bytes);
+                            col_buf.push(&lossy);
+                        }
+                    } else {
+                        col_buf.push_empty();
+                    }
+                }
+            }
+            Ok(false) => break,
+            // Match Polars `.with_ignore_errors(true)`: skip malformed mid-file lines rather than aborting.
+            Err(_) => continue,
+        }
+    }
+
+    DataTable::new(columns)
+}
+
+/// Loads a validated JSONL or CSV/TSV file into an immutable contiguous `DataTable`.
+pub fn load_table_from_path(path: &PathBuf, fmt: DetectedFileFormat) -> Result<DataTable, String> {
+    match fmt {
+        DetectedFileFormat::Jsonl => parse_jsonl_to_table(path),
+        DetectedFileFormat::Delimited(sep) => parse_delimited_to_table(path, sep),
     }
 }
 
@@ -520,7 +587,7 @@ mod tests {
             detect_and_validate_file_format(&valid_long_jsonl),
             Ok(DetectedFileFormat::Jsonl)
         ));
-        let df = load_dataframe_from_path(&valid_long_jsonl, DetectedFileFormat::Jsonl).unwrap();
+        let df = load_table_from_path(&valid_long_jsonl, DetectedFileFormat::Jsonl).unwrap();
         assert_eq!(df.height(), 1);
         let _ = std::fs::remove_file(&valid_long_jsonl);
 
@@ -553,5 +620,63 @@ mod tests {
             err_1mb
         );
         let _ = std::fs::remove_file(&over_1mb_path);
+    }
+
+    #[test]
+    fn test_delimited_pipe_semicolon_quotes_and_lossless_epochs() {
+        let dir = std::env::temp_dir();
+        let pipe_csv = dir.join("ostabex_test_pipe_epochs.csv");
+        {
+            let mut f = File::create(&pipe_csv).unwrap();
+            writeln!(f, "EpochTs|Host|CommandLine").unwrap();
+            writeln!(
+                f,
+                "1700000000.123456|ws01|\"cmd.exe /c \"\"echo a|b\"\"\""
+            )
+            .unwrap();
+            writeln!(f, "1700000005.000001|srv02|whoami").unwrap();
+        }
+        let fmt = detect_and_validate_file_format(&pipe_csv).unwrap();
+        assert!(matches!(fmt, DetectedFileFormat::Delimited(b'|')));
+
+        let table = load_table_from_path(&pipe_csv, fmt).unwrap();
+        assert_eq!(table.height(), 2);
+        assert_eq!(
+            table.column("EpochTs").unwrap().get(0),
+            "1700000000.123456"
+        );
+        assert_eq!(
+            table.column("CommandLine").unwrap().get(0),
+            "cmd.exe /c \"echo a|b\""
+        );
+        let _ = std::fs::remove_file(&pipe_csv);
+    }
+
+    #[test]
+    fn test_binary_rejection_and_jsonl_schema_drift() {
+        let dir = std::env::temp_dir();
+
+        // Reject ELF binary signature
+        let fake_elf = dir.join("ostabex_test_fake_bin.csv");
+        std::fs::write(&fake_elf, b"\x7fELF\x02\x01\x01\x00binary_payload").unwrap();
+        assert!(detect_and_validate_file_format(&fake_elf).is_err());
+        let _ = std::fs::remove_file(&fake_elf);
+
+        // JSONL schema drift (new column introduced on row 2)
+        let drift_jsonl = dir.join("ostabex_test_drift.jsonl");
+        {
+            let mut f = File::create(&drift_jsonl).unwrap();
+            writeln!(f, "{{\"ts\":\"2025-05-01T10:00:00Z\",\"host\":\"h1\"}}").unwrap();
+            writeln!(
+                f,
+                "{{\"ts\":\"2025-05-01T10:01:00Z\",\"host\":\"h2\",\"extra\":\"drift_val\"}}"
+            )
+            .unwrap();
+        }
+        let table = load_table_from_path(&drift_jsonl, DetectedFileFormat::Jsonl).unwrap();
+        assert_eq!(table.height(), 2);
+        assert_eq!(table.column("extra").unwrap().get(0), "");
+        assert_eq!(table.column("extra").unwrap().get(1), "drift_val");
+        let _ = std::fs::remove_file(&drift_jsonl);
     }
 }

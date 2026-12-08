@@ -1,10 +1,8 @@
+use crate::engine::{GroupedTable, TableView};
 use eframe::egui;
-use polars_core::prelude::{Column as PolarsColumn, DataFrame};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const INTERNAL_ID_COL: &str = "__ostabex_row_id";
 pub const APP_NAME: &str = "ostabex";
 pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -70,8 +68,8 @@ pub struct ViewSlot {
     pub anchor_row: Option<usize>,
     pub cursor_row: Option<usize>,
     pub inspector_row: Option<usize>,
-    pub view_df: Option<Arc<DataFrame>>,
-    pub grouped_df: Option<Arc<DataFrame>>,
+    pub view_df: Option<Arc<TableView>>,
+    pub grouped_df: Option<Arc<GroupedTable>>,
     pub dirty: bool,
 }
 
@@ -154,26 +152,6 @@ impl TsDateOrder {
     #[inline]
     pub fn prefers_day_first(self) -> bool {
         !matches!(self, Self::MonthFirst)
-    }
-}
-
-/// Zero-copy cell string extraction for StringChunked columns, falling back to formatted AnyValue
-/// only for non-string (e.g. numeric) columns. Eliminates thousands of heap allocations per frame.
-#[inline]
-pub fn get_cell_cow(col: &PolarsColumn, row_idx: usize) -> Option<Cow<'_, str>> {
-    if let Ok(ca) = col.str() {
-        return Some(Cow::Borrowed(ca.get(row_idx).unwrap_or("")));
-    }
-    let val = col.get(row_idx).ok()?;
-    match val {
-        polars_core::datatypes::AnyValue::Float64(v) => Some(Cow::Owned(format!("{}", v))),
-        polars_core::datatypes::AnyValue::Float32(v) => Some(Cow::Owned(format!("{}", v))),
-        polars_core::datatypes::AnyValue::Null => Some(Cow::Borrowed("")),
-        other => {
-            let s = other.to_string();
-            let trimmed = s.trim_matches('"');
-            Some(Cow::Owned(trimmed.to_string()))
-        }
     }
 }
 

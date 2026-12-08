@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0]
+
+- Upgraded UI and graphics dependencies to their latest releases (`eframe` / `egui` / `egui_extras` 0.38.0 with `skrifa` font engine, `glow` 0.17, `wgpu` 30.0.2) and trimmed unused default features (`egui_extras` MIME/loader bloat and separate direct `wgpu` pin).
+- Replaced `polars-*` (`tokio`/`object_store`/`quick-xml` transitive bloat) and the C `mimalloc` allocator on Windows with a 100% pure-Rust contiguous UTF-8 arena columnar engine (`src/engine.rs`) and zero-churn JSONL scratch buffer built directly on `csv` 1.4, `rayon` 1.12, `regex` 1.13, and `ahash` 0.8 — eliminating ~200 transitive crates and all C dependencies on Windows, passing `cargo audit` with 0 vulnerabilities and 0 unmaintained warnings, halving per-cell index RAM, and representing filtered/sorted views as lightweight 4-byte/row index slices.
+- Enabled release ThinLTO (`lto = "thin"`, `codegen-units = 1`) for smaller stripped binaries and faster runtime throughput.
+- Expanded system multilingual font validation (`is_valid_scalable_font`) for `egui 0.38`'s `skrifa` engine to support `.ttc` font collections and `.otf` OpenType CFF fonts in addition to `.ttf` for Arabic/Hebrew and CJK scripts while capping CJK fallback memory.
+- Added automated unit and headless UI regression tests across `engine`, `loader`, `formatter`, `persistence`, `icon`, and `app` (and fixed `egui 0.38` `TableStyle` row-stride mouse-press selection offset / `Ctrl+Click` release deduplication, escaped `|` column-name parsing in `~/.ostabex_views.cfg`, and truncated `{"` JSON detection in `try_pretty_print_dfir`), enforced before every local `Makefile` and GitHub Actions release build via `cargo test --locked`.
+
 ## [1.1.4]
 
 - Fixed column drag-and-drop reordering so columns can be moved left-to-right as well as right-to-left.

@@ -1,23 +1,17 @@
+use crate::engine::{self, DataTable, StringColumn, TableView};
 use crate::formatter;
 use crate::loader;
 use crate::persistence;
 use crate::types::{
-    escape_regex_literal, get_cell_cow, DetectedFileFormat, FilterOp, TsDateOrder, UiActions,
-    ViewSlot, APP_NAME, APP_VERSION, DEFAULT_FONT_SIZE, FILTER_DEBOUNCE_MS, FONT_SIZE_OPTIONS,
-    GLOBAL_REGEX_DEBOUNCE_MS, INTERNAL_ID_COL, MAX_FONT_SIZE, MAX_LOG_ENTRIES,
-    MAX_TAG_COMMENT_CHARS, MIN_FONT_SIZE, NUM_VIEWS,
+    escape_regex_literal, DetectedFileFormat, FilterOp, TsDateOrder, UiActions, ViewSlot, APP_NAME,
+    APP_VERSION, DEFAULT_FONT_SIZE, FILTER_DEBOUNCE_MS, FONT_SIZE_OPTIONS,
+    GLOBAL_REGEX_DEBOUNCE_MS, MAX_FONT_SIZE, MAX_LOG_ENTRIES, MAX_TAG_COMMENT_CHARS, MIN_FONT_SIZE,
+    NUM_VIEWS,
 };
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, TextStyle,
 };
 use egui_extras::{Column, TableBuilder};
-use polars_core::prelude::{
-    BooleanChunked, Column as PolarsColumn, DataFrame, DataType, IntoColumn, NamedFrom, Series,
-    SortMultipleOptions,
-};
-use polars_io::csv::write::CsvWriter;
-use polars_io::SerWriter;
-use polars_lazy::prelude::{col, len, lit, Expr, GetOutput, IntoLazy, LazyFrame};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -28,7 +22,7 @@ use std::time::{Duration, Instant};
 pub struct TimelineApp {
     pub current_csv_path: Option<PathBuf>,
     pub pending_window_title: Option<String>,
-    pub raw_df: Option<Arc<DataFrame>>,
+    pub raw_df: Option<Arc<DataTable>>,
 
     // Theme & Dynamic Font Scaling (10pt - 16pt)
     pub dark_mode: bool,
@@ -45,6 +39,8 @@ pub struct TimelineApp {
     pub h_scroll_col: usize,
     pub file_epoch: u64,
     pub layout_epoch: u64,
+    pub applied_layout_epoch: u64,
+    pub view_vscroll_offsets: [f32; NUM_VIEWS],
 
     // Verified Timestamp & Numeric Columns
     pub timestamp_columns: HashMap<String, TsDateOrder>,
@@ -76,6 +72,7 @@ pub struct TimelineApp {
 
     // Interactive Gesture & Popup State
     pub dragged_col: Option<(usize, egui::Pos2)>,
+    pub press_handled_row: Option<usize>,
     pub hovered_grid_col: Option<String>,
     pub active_popup_col: Option<String>,
     pub popup_distinct_vals: Vec<(String, u32)>,
@@ -102,6 +99,8 @@ impl Default for TimelineApp {
             h_scroll_col: 0,
             file_epoch: 0,
             layout_epoch: 0,
+            applied_layout_epoch: 0,
+            view_vscroll_offsets: [0.0; NUM_VIEWS],
             timestamp_columns: HashMap::new(),
             numeric_columns: HashSet::new(),
             scroll_to_row: None,
@@ -125,6 +124,7 @@ impl Default for TimelineApp {
             status_msg: String::new(),
             pending_debounce_until: None,
             dragged_col: None,
+            press_handled_row: None,
             hovered_grid_col: None,
             active_popup_col: None,
             popup_distinct_vals: Vec::new(),
@@ -162,30 +162,38 @@ impl TimelineApp {
         }
     }
 
-    /// Validates that `bytes` is a single-face TrueType (`sfnt`) font with intact required tables
-    /// before passing it to `egui`/`ab_glyph` (which panics on `.ttc`, CFF/OTF, or cloud-stub files).
-    pub fn is_valid_truetype_sfnt(bytes: &[u8]) -> bool {
-        if bytes.len() < 12 {
+    /// Validates that a single `sfnt` directory at `sfnt_offset` inside `bytes` has valid table bounds
+    /// and contains either TrueType (`glyf`+`loca`) or OpenType CFF (`CFF `/`CFF2`) outlines for `skrifa`.
+    fn validate_sfnt_at(bytes: &[u8], sfnt_offset: usize) -> bool {
+        let Some(hdr_end) = sfnt_offset.checked_add(12) else {
+            return false;
+        };
+        if hdr_end > bytes.len() {
             return false;
         }
-        let magic = &bytes[0..4];
-        if magic != [0x00, 0x01, 0x00, 0x00] && magic != b"true" {
+        let magic = &bytes[sfnt_offset..sfnt_offset + 4];
+        if magic != [0x00, 0x01, 0x00, 0x00] && magic != b"true" && magic != b"OTTO" {
             return false;
         }
-        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        let num_tables =
+            u16::from_be_bytes([bytes[sfnt_offset + 4], bytes[sfnt_offset + 5]]) as usize;
         if num_tables == 0 || num_tables > 128 {
             return false;
         }
-        let Some(dir_end) = 12usize.checked_add(num_tables.saturating_mul(16)) else {
+        let Some(dir_end) = hdr_end.checked_add(num_tables.saturating_mul(16)) else {
             return false;
         };
         if dir_end > bytes.len() {
             return false;
         }
 
-        let mut required_mask: u8 = 0;
+        let mut core_mask: u8 = 0;
+        let mut has_loca = false;
+        let mut has_glyf = false;
+        let mut has_cff = false;
+
         for i in 0..num_tables {
-            let rec = &bytes[12 + i * 16..12 + (i + 1) * 16];
+            let rec = &bytes[hdr_end + i * 16..hdr_end + (i + 1) * 16];
             let tag = &rec[0..4];
             let offset = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
             let length = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
@@ -196,69 +204,103 @@ impl TimelineApp {
                 return false;
             }
             match tag {
-                b"cmap" => required_mask |= 1 << 0,
-                b"head" => required_mask |= 1 << 1,
-                b"hhea" => required_mask |= 1 << 2,
-                b"hmtx" => required_mask |= 1 << 3,
-                b"maxp" => required_mask |= 1 << 4,
-                b"loca" => required_mask |= 1 << 5,
-                b"glyf" => required_mask |= 1 << 6,
+                b"cmap" => core_mask |= 1 << 0,
+                b"head" => core_mask |= 1 << 1,
+                b"hhea" => core_mask |= 1 << 2,
+                b"hmtx" => core_mask |= 1 << 3,
+                b"maxp" => core_mask |= 1 << 4,
+                b"loca" => has_loca = true,
+                b"glyf" => has_glyf = true,
+                b"CFF " | b"CFF2" => has_cff = true,
                 _ => {}
             }
         }
-        required_mask == 0x7F
+        core_mask == 0x1F && ((has_loca && has_glyf) || has_cff)
     }
 
-    /// Discovers and registers system `.ttf` fallback fonts for Arabic and CJK/Unicode text.
+    /// Validates that `bytes` is an intact TrueType (`.ttf`), OpenType (`.otf`), or Font Collection (`.ttc`)
+    /// supported by `egui 0.38` (`skrifa`), rejecting 0-byte cloud font stubs or truncated files.
+    pub fn is_valid_scalable_font(bytes: &[u8]) -> bool {
+        if bytes.len() < 16 {
+            return false;
+        }
+        if &bytes[0..4] == b"ttcf" {
+            let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            if num_fonts == 0 || num_fonts > 64 {
+                return false;
+            }
+            let face0_offset =
+                u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+            Self::validate_sfnt_at(bytes, face0_offset)
+        } else {
+            Self::validate_sfnt_at(bytes, 0)
+        }
+    }
+
+    /// Discovers and registers system `.ttf`/`.ttc`/`.otf` fallback fonts for Arabic, Hebrew, and CJK text
+    /// (Latin & Cyrillic are already covered by `egui`'s built-in `Ubuntu-Light` and `Hack` default fonts).
     pub fn configure_multilingual_fonts(&mut self, ctx: &egui::Context) {
         let mut fonts = FontDefinitions::default();
         let mut candidate_paths: Vec<PathBuf> = Vec::new();
 
-        // Pure .ttf files for Arabic (U+0600 / U+FE70) and Chinese/CJK (U+4E00..U+9FFF)
-        let static_paths: &[&str] = &[
+        // 1. Lightweight Arabic / Hebrew / broad Unicode fallback candidates
+        let rtl_unicode_paths: &[&str] = &[
             "C:\\Windows\\Fonts\\tahoma.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
             "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\simhei.ttf",
-            "C:\\Windows\\Fonts\\kaiu.ttf",
-            "C:\\Windows\\Fonts\\malgun.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttf",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttf",
-            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            "/usr/share/fonts/truetype/arphic/uming.ttf",
-            "/usr/share/fonts/truetype/arphic/ukai.ttf",
+            "/System/Library/Fonts/GeezaPro.ttc",
             "/System/Library/Fonts/Supplemental/Tahoma.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/Library/Fonts/Arial Unicode.ttf",
         ];
-
-        for s in static_paths {
+        for s in rtl_unicode_paths {
             let pb = PathBuf::from(s);
             if pb.exists() && !candidate_paths.contains(&pb) {
                 candidate_paths.push(pb);
             }
         }
 
+        // 2. CJK (Chinese / Japanese / Korean) fallback candidates — stop after finding up to 2 so RAM stays minimal!
+        let cjk_paths: &[&str] = &[
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            "C:\\Windows\\Fonts\\simhei.ttf",
+            "C:\\Windows\\Fonts\\malgun.ttf",
+            "C:\\Windows\\Fonts\\msgothic.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ];
+        let mut cjk_added = 0usize;
+        for s in cjk_paths {
+            let pb = PathBuf::from(s);
+            if pb.exists() && !candidate_paths.contains(&pb) {
+                candidate_paths.push(pb);
+                cjk_added += 1;
+                if cjk_added >= 2 {
+                    break;
+                }
+            }
+        }
+
         #[cfg(not(windows))]
         {
-            for query in [
-                "DejaVu Sans:fontformat=TrueType",
-                ":lang=ar:fontformat=TrueType",
-                ":lang=zh:fontformat=TrueType",
-                ":lang=ja:fontformat=TrueType",
-            ] {
+            for query in ["DejaVu Sans", ":lang=ar", ":lang=zh"] {
                 if let Ok(out) = std::process::Command::new("fc-match")
                     .args(["-f", "%{file}", query])
                     .output()
                 {
                     let p_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if p_str.to_ascii_lowercase().ends_with(".ttf") {
+                    let lower = p_str.to_ascii_lowercase();
+                    if lower.ends_with(".ttf")
+                        || lower.ends_with(".ttc")
+                        || lower.ends_with(".otf")
+                    {
                         let pb = PathBuf::from(p_str);
                         if pb.exists() && !candidate_paths.contains(&pb) {
                             candidate_paths.push(pb);
@@ -271,7 +313,7 @@ impl TimelineApp {
         let mut loaded_names = Vec::new();
         for (idx, path) in candidate_paths.iter().enumerate() {
             if let Ok(bytes) = std::fs::read(path) {
-                if !Self::is_valid_truetype_sfnt(&bytes) {
+                if !Self::is_valid_scalable_font(&bytes) {
                     self.log_warn(format!(
                         "Skipped non-standard or stub font file '{}'",
                         path.display()
@@ -281,7 +323,7 @@ impl TimelineApp {
                 let font_name = format!("sys_fallback_{}", idx);
                 fonts
                     .font_data
-                    .insert(font_name.clone(), FontData::from_owned(bytes));
+                    .insert(font_name.clone(), Arc::new(FontData::from_owned(bytes)));
                 if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
                     fam.push(font_name.clone());
                 }
@@ -303,7 +345,7 @@ impl TimelineApp {
             Ok(()) => {
                 if !loaded_names.is_empty() {
                     self.log_info(format!(
-                        "Loaded multilingual .ttf fallback fonts: {}",
+                        "Loaded multilingual fallback fonts: {}",
                         loaded_names.join(", ")
                     ));
                 }
@@ -344,11 +386,12 @@ impl TimelineApp {
 
     /// Applies the current Dark/Light theme and `10pt–16pt` font size to the egui context.
     pub fn apply_theme_and_font(&self, ctx: &egui::Context) {
-        ctx.set_theme(if self.dark_mode {
-            egui::ThemePreference::Dark
+        let theme = if self.dark_mode {
+            egui::Theme::Dark
         } else {
-            egui::ThemePreference::Light
-        });
+            egui::Theme::Light
+        };
+        ctx.set_theme(theme);
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.dark_mode {
             egui::SystemTheme::Dark
         } else {
@@ -369,10 +412,13 @@ impl TimelineApp {
             visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0, 60, 130));
             visuals.faint_bg_color = Color32::from_gray(236);
         }
-        ctx.set_visuals(visuals);
+
+        visuals.table.cell_margin = egui::Margin::symmetric(4, 0);
 
         let sz = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.style_of(theme)).clone();
+        style.visuals = visuals;
+        style.scroll_animation = egui::style::ScrollAnimation::none();
         style
             .text_styles
             .insert(TextStyle::Body, FontId::proportional(sz));
@@ -388,7 +434,7 @@ impl TimelineApp {
         style
             .text_styles
             .insert(TextStyle::Heading, FontId::proportional(sz + 3.0));
-        ctx.set_style(style);
+        ctx.set_style_of(theme, style);
     }
 
     /// Computes the High-DPI physical-pixel-aligned row height for zero-bounce 1-line scrolling.
@@ -718,7 +764,9 @@ impl TimelineApp {
             if !trimmed.starts_with(&prefix) {
                 continue;
             }
-            let parts: Vec<&str> = trimmed.splitn(5, '|').collect();
+            let Some(parts) = persistence::split_views_cfg_fields(trimmed) else {
+                continue;
+            };
             let saved_vis = persistence::split_cfg_items(parts[1]);
             let saved_hid = persistence::split_cfg_items(parts[2]);
 
@@ -831,16 +879,11 @@ impl TimelineApp {
         };
 
         let is_jsonl = detected_fmt == DetectedFileFormat::Jsonl;
-        let load_res = loader::load_dataframe_from_path(&path, detected_fmt);
+        let load_res = loader::load_table_from_path(&path, detected_fmt);
 
         match load_res {
-            Ok(df_with_id) => {
-                let orig_cols: Vec<String> = df_with_id
-                    .get_column_names()
-                    .iter()
-                    .filter(|s| ***s != INTERNAL_ID_COL)
-                    .map(|s| s.to_string())
-                    .collect();
+            Ok(table) => {
+                let orig_cols: Vec<String> = table.column_names();
 
                 let short_filename = path
                     .file_name()
@@ -861,9 +904,9 @@ impl TimelineApp {
                 self.detected_profile = formatter::detect_schema(&orig_cols, is_jsonl);
 
                 self.timestamp_columns =
-                    formatter::detect_timestamp_columns(&df_with_id, &orig_cols);
+                    formatter::detect_timestamp_columns(&table, &orig_cols);
                 self.numeric_columns = formatter::detect_numeric_columns(
-                    &df_with_id,
+                    &table,
                     &orig_cols,
                     &self.timestamp_columns,
                 );
@@ -879,10 +922,11 @@ impl TimelineApp {
                 self.h_scroll_col = 0;
                 self.scroll_to_row = None;
                 self.reset_vscroll_to_top = true;
+                self.view_vscroll_offsets = [0.0; NUM_VIEWS];
                 self.dragged_col = None;
 
                 let restored_layout = self.load_view_settings();
-                let restored_tags = self.load_tags_sidecar(df_with_id.height());
+                let restored_tags = self.load_tags_sidecar(table.height());
                 self.file_epoch = self.file_epoch.wrapping_add(1);
                 self.layout_epoch = self.layout_epoch.wrapping_add(1);
                 self.hovered_grid_col = None;
@@ -891,7 +935,7 @@ impl TimelineApp {
                 self.log_info(format!(
                     "Loaded '{}' ({} rows, {} cols, profile: {}, TS cols: {:?}, Num cols: {:?})",
                     path.display(),
-                    df_with_id.height(),
+                    table.height(),
                     self.all_columns.len(),
                     self.detected_profile,
                     self.timestamp_columns,
@@ -901,7 +945,7 @@ impl TimelineApp {
                 self.status_msg = format!(
                     "Loaded {} | Rows: {} | Cols: {} (TS: {}, Num: {}){}{}",
                     short_filename,
-                    df_with_id.height(),
+                    table.height(),
                     self.all_columns.len(),
                     self.timestamp_columns.len(),
                     self.numeric_columns.len(),
@@ -917,8 +961,9 @@ impl TimelineApp {
                     }
                 );
 
-                let arc_df = Arc::new(df_with_id);
-                self.raw_df = Some(Arc::clone(&arc_df));
+                let arc_table = Arc::new(table);
+                let initial_view = Arc::new(TableView::full(Arc::clone(&arc_table)));
+                self.raw_df = Some(arc_table);
                 self.active_view = 0;
                 let default_slot = ViewSlot {
                     time_col: guessed_time_col,
@@ -926,7 +971,7 @@ impl TimelineApp {
                     show_ts_ms: false,
                     inspector_pretty: true,
                     group_sort: Some(("Count".to_string(), true)),
-                    view_df: Some(arc_df),
+                    view_df: Some(initial_view),
                     grouped_df: None,
                     dirty: false,
                     ..Default::default()
@@ -945,151 +990,35 @@ impl TimelineApp {
         }
     }
 
-    /// Builds the Polars `LazyFrame` filter pipeline for the active view.
-    pub fn build_filtered_lazyframe(&self, ignore_checkbox_col: Option<&str>) -> Option<LazyFrame> {
-        let raw = self.raw_df.as_ref()?;
-        let mut lf = (**raw).clone().lazy();
+    /// Computes matching raw `u32` row IDs for the active view (or `Ok(None)` when unfiltered).
+    fn compute_filtered_row_ids(
+        &self,
+        ignore_checkbox_col: Option<&str>,
+        apply_tag_filter: bool,
+    ) -> Result<Option<Vec<u32>>, String> {
+        let Some(raw) = self.raw_df.as_ref() else {
+            return Ok(Some(Vec::new()));
+        };
         let v = self.view();
-
-        for (col_name, cf) in &v.column_filters {
-            let str_col = col(col_name).cast(DataType::String).fill_null(lit(""));
-            let q = cf.query.trim();
-            if !q.is_empty() {
-                let expr = match cf.op {
-                    FilterOp::Regex => str_col
-                        .clone()
-                        .str()
-                        .contains(lit(format!("(?i){}", q)), false),
-                    FilterOp::NotContains => str_col
-                        .clone()
-                        .str()
-                        .contains(lit(format!("(?i){}", q)), false)
-                        .not(),
-                    FilterOp::Equals => str_col
-                        .clone()
-                        .str()
-                        .to_lowercase()
-                        .eq(lit(q.to_lowercase())),
-                };
-                lf = lf.filter(expr);
-            }
-
-            if ignore_checkbox_col != Some(col_name.as_str()) && !cf.selected_values.is_empty() {
-                let distinct_expr = cf
-                    .selected_values
-                    .iter()
-                    .map(|val| str_col.clone().eq(lit(val.as_str())))
-                    .reduce(|prev, e| prev.or(e));
-                if let Some(expr) = distinct_expr {
-                    lf = lf.filter(expr);
-                }
-            }
-        }
-
-        if !v.time_col.is_empty() && self.all_columns.contains(&v.time_col) {
-            let ts_order = self.timestamp_columns.get(&v.time_col).copied();
-            let prefer_dmy = ts_order.map_or(true, |o| o.prefers_day_first());
-            let t_col = if let Some(order) = ts_order {
-                Self::normalized_ts_expr(&v.time_col, order)
-            } else {
-                col(&v.time_col).cast(DataType::String)
-            };
-            if !v.time_from.trim().is_empty() {
-                let norm_from =
-                    formatter::normalize_timestamp_bound(v.time_from.trim(), false, prefer_dmy);
-                lf = lf.filter(t_col.clone().gt_eq(lit(norm_from)));
-            }
-            if !v.time_to.trim().is_empty() {
-                let norm_to =
-                    formatter::normalize_timestamp_bound(v.time_to.trim(), true, prefer_dmy);
-                lf = lf.filter(t_col.lt_eq(lit(norm_to)));
-            }
-        }
-
-        let g = v.global_search.trim();
-        if !g.is_empty() {
-            let pat = format!("(?i){}", g);
-            let mut global_expr = self
-                .visible_columns
-                .iter()
-                .map(|c| {
-                    col(c)
-                        .cast(DataType::String)
-                        .str()
-                        .contains(lit(pat.clone()), false)
-                })
-                .reduce(|prev, e| prev.or(e));
-
-            // Also match tagged rows whose analyst comment matches the global regex (`O(tagged_rows)`).
-            for matched_id in self.matching_tagged_comment_row_ids(&pat) {
-                let id_expr = col(INTERNAL_ID_COL).eq(lit(matched_id));
-                global_expr = Some(match global_expr {
-                    Some(prev) => prev.or(id_expr),
-                    None => id_expr,
-                });
-            }
-
-            if let Some(expr) = global_expr {
-                lf = lf.filter(expr);
-            }
-        }
-
-        Some(lf)
-    }
-
-    /// Evaluates the global regex pattern against non-empty tagged row comments and returns matching row IDs.
-    pub fn matching_tagged_comment_row_ids(&self, pat: &str) -> Vec<u32> {
-        let mut ids: Vec<u32> = Vec::new();
-        let mut comments: Vec<&str> = Vec::new();
-        for (&id, comment) in &self.tagged_rows {
-            if !comment.is_empty() {
-                ids.push(id);
-                comments.push(comment.as_str());
-            }
-        }
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        let Ok(df) = DataFrame::new(vec![
-            Series::new("id".into(), ids).into(),
-            Series::new("comment".into(), comments).into(),
-        ]) else {
-            return Vec::new();
-        };
-        let Ok(matched) = df
-            .lazy()
-            .filter(col("comment").str().contains(lit(pat.to_string()), false))
-            .collect()
-        else {
-            return Vec::new();
-        };
-        matched
-            .column("id")
-            .ok()
-            .and_then(|c| c.u32().ok())
-            .map(|ca| ca.into_no_null_iter().collect())
-            .unwrap_or_default()
-    }
-
-    /// Builds a Polars `Expr` normalizing `[TS]` strings to canonical `YYYY-MM-DD HH:MM:SS.SSS` for chronological sorting and time slicing.
-    fn normalized_ts_expr(col_name: &str, order: TsDateOrder) -> Expr {
-        let prefer_dmy = order.prefers_day_first();
-        col(col_name).cast(DataType::String).map(
-            move |c: PolarsColumn| {
-                let ca = c.str()?;
-                let out = ca.apply_into_string_amortized(|val, buf| {
-                    formatter::write_normalized_ts_sort_key(val, prefer_dmy, buf);
-                });
-                Ok(Some(out.into_column()))
-            },
-            GetOutput::from_type(DataType::String),
+        engine::filter_row_ids(
+            raw,
+            &v.column_filters,
+            ignore_checkbox_col,
+            &v.time_col,
+            &v.time_from,
+            &v.time_to,
+            &self.timestamp_columns,
+            &v.global_search,
+            &self.visible_columns,
+            &self.tagged_rows,
+            apply_tag_filter && v.only_show_tagged,
         )
     }
 
-    /// Executes the Polars filter, sort, tag mask, and single-pass group-by pipeline for the active view.
+    /// Executes the parallel filter, sort, tag mask, and single-pass group-by pipeline for the active view.
     pub fn recompute_view(&mut self) {
         self.pending_debounce_until = None;
-        let Some(raw) = &self.raw_df else {
+        let Some(raw) = self.raw_df.clone() else {
             return;
         };
         let raw_height = raw.height();
@@ -1101,94 +1030,56 @@ impl TimelineApp {
             let mut anc_id = None;
             let mut insp_id = None;
 
-            if let Some(old_df) = &v.view_df {
-                if let Ok(id_col) = old_df.column(INTERNAL_ID_COL).and_then(|c| c.u32()) {
-                    for &r in &v.selected_rows {
-                        if let Some(id) = id_col.get(r) {
-                            sel_ids.insert(id);
-                        }
+            if let Some(old_view) = &v.view_df {
+                for &r in &v.selected_rows {
+                    if let Some(id) = old_view.row_id(r) {
+                        sel_ids.insert(id);
                     }
-                    cur_id = v
-                        .cursor_row
-                        .and_then(|r| id_col.get(r))
-                        .or_else(|| v.selected_rows.iter().copied().min().and_then(|r| id_col.get(r)));
-                    anc_id = v.anchor_row.and_then(|r| id_col.get(r));
-                    insp_id = v.inspector_row.and_then(|r| id_col.get(r));
                 }
+                cur_id = v
+                    .cursor_row
+                    .and_then(|r| old_view.row_id(r))
+                    .or_else(|| {
+                        v.selected_rows
+                            .iter()
+                            .copied()
+                            .min()
+                            .and_then(|r| old_view.row_id(r))
+                    });
+                anc_id = v.anchor_row.and_then(|r| old_view.row_id(r));
+                insp_id = v.inspector_row.and_then(|r| old_view.row_id(r));
             }
             (had_sel, sel_ids, cur_id, anc_id, insp_id)
         };
 
-        let Some(mut lf) = self.build_filtered_lazyframe(None) else {
-            return;
-        };
-
-        if let Some((scol, desc)) = &self.view().sort_col {
-            let sort_opts = SortMultipleOptions::default()
-                .with_order_descending(*desc)
-                .with_nulls_last(true);
-
-            if self.numeric_columns.contains(scol) {
-                lf = lf.sort_by_exprs([col(scol).cast(DataType::Float64)], sort_opts);
-            } else if let Some(&ts_order) = self.timestamp_columns.get(scol) {
-                lf = lf.sort_by_exprs([Self::normalized_ts_expr(scol, ts_order)], sort_opts);
-            } else {
-                lf = lf.sort([scol.as_str()], sort_opts);
-            }
-        }
-
-        match lf.collect() {
-            Ok(mut filtered) => {
-                if self.view().only_show_tagged {
-                    if let Ok(id_u32) = filtered.column(INTERNAL_ID_COL).and_then(|c| c.u32()) {
-                        let mask: BooleanChunked = id_u32
-                            .into_iter()
-                            .map(|opt_id| {
-                                opt_id.map_or(false, |id| self.tagged_rows.contains_key(&id))
-                            })
-                            .collect();
-                        if let Ok(tagged_df) = filtered.filter(&mask) {
-                            filtered = tagged_df;
-                        }
+        match self.compute_filtered_row_ids(None, true) {
+            Ok(mut opt_ids) => {
+                if let Some((scol, desc)) = self.view().sort_col.clone() {
+                    if let Some(sorted) = engine::sort_row_ids(
+                        &raw,
+                        opt_ids.take(),
+                        &scol,
+                        desc,
+                        &self.numeric_columns,
+                        &self.timestamp_columns,
+                    ) {
+                        opt_ids = Some(sorted);
                     }
                 }
 
-                let filtered_height = filtered.height();
-
-                // Single-pass Group-By: aggregate on already-filtered `filtered` DataFrame instead of scanning `raw_df` twice!
-                let new_grouped_df = if !self.view().group_by_cols.is_empty() {
-                    let grp_exprs: Vec<Expr> =
-                        self.view().group_by_cols.iter().map(|c| col(c)).collect();
-                    let (g_sort_col, g_desc) = self
-                        .view()
-                        .group_sort
-                        .clone()
-                        .filter(|(sc, _)| sc == "Count" || self.view().group_by_cols.contains(sc))
-                        .unwrap_or_else(|| ("Count".to_string(), true));
-
-                    let g_opts = SortMultipleOptions::default()
-                        .with_order_descending(g_desc)
-                        .with_nulls_last(true);
-
-                    let mut grouped_lf = filtered
-                        .clone()
-                        .lazy()
-                        .group_by(grp_exprs)
-                        .agg([len().alias("Count")]);
-                    if g_sort_col != "Count" && self.numeric_columns.contains(&g_sort_col) {
-                        grouped_lf = grouped_lf
-                            .sort_by_exprs([col(&g_sort_col).cast(DataType::Float64)], g_opts);
-                    } else if let Some(&ts_order) = self.timestamp_columns.get(&g_sort_col) {
-                        grouped_lf = grouped_lf
-                            .sort_by_exprs([Self::normalized_ts_expr(&g_sort_col, ts_order)], g_opts);
-                    } else {
-                        grouped_lf = grouped_lf.sort([g_sort_col.as_str()], g_opts);
-                    }
-
-                    grouped_lf.collect().ok().map(Arc::new)
-                } else {
-                    None
+                let new_view = match opt_ids {
+                    Some(ids) => Arc::new(TableView::from_row_ids(Arc::clone(&raw), ids)),
+                    None => Arc::new(TableView::full(Arc::clone(&raw))),
                 };
+                let filtered_height = new_view.height();
+
+                let new_grouped_df = engine::compute_grouped_table(
+                    &new_view,
+                    &self.view().group_by_cols,
+                    self.view().group_sort.as_ref(),
+                    &self.numeric_columns,
+                    &self.timestamp_columns,
+                );
 
                 let mut new_selected_rows = HashSet::new();
                 let mut first_selected_new_idx = None;
@@ -1201,26 +1092,24 @@ impl TimelineApp {
                     || prev_anchor_id.is_some()
                     || prev_inspector_id.is_some()
                 {
-                    if let Ok(id_u32) = filtered.column(INTERNAL_ID_COL).and_then(|c| c.u32()) {
-                        for (new_idx, opt_id) in id_u32.into_iter().enumerate() {
-                            let Some(id) = opt_id else {
-                                continue;
-                            };
-                            if prev_selected_ids.contains(&id) {
-                                new_selected_rows.insert(new_idx);
-                                if first_selected_new_idx.is_none() {
-                                    first_selected_new_idx = Some(new_idx);
-                                }
+                    for new_idx in 0..filtered_height {
+                        let Some(id) = new_view.row_id(new_idx) else {
+                            continue;
+                        };
+                        if prev_selected_ids.contains(&id) {
+                            new_selected_rows.insert(new_idx);
+                            if first_selected_new_idx.is_none() {
+                                first_selected_new_idx = Some(new_idx);
                             }
-                            if Some(id) == prev_cursor_id {
-                                new_cursor_row = Some(new_idx);
-                            }
-                            if Some(id) == prev_anchor_id {
-                                new_anchor_row = Some(new_idx);
-                            }
-                            if Some(id) == prev_inspector_id {
-                                new_inspector_row = Some(new_idx);
-                            }
+                        }
+                        if Some(id) == prev_cursor_id {
+                            new_cursor_row = Some(new_idx);
+                        }
+                        if Some(id) == prev_anchor_id {
+                            new_anchor_row = Some(new_idx);
+                        }
+                        if Some(id) == prev_inspector_id {
+                            new_inspector_row = Some(new_idx);
                         }
                     }
                 }
@@ -1232,7 +1121,7 @@ impl TimelineApp {
                     v_mut.cursor_row = target_cursor;
                     v_mut.anchor_row = new_anchor_row.or(target_cursor);
                     v_mut.inspector_row = new_inspector_row;
-                    v_mut.view_df = Some(Arc::new(filtered));
+                    v_mut.view_df = Some(new_view);
                     v_mut.grouped_df = new_grouped_df;
                     v_mut.dirty = false;
                     self.scroll_to_row = target_cursor;
@@ -1242,7 +1131,7 @@ impl TimelineApp {
                     v_mut.anchor_row = None;
                     v_mut.cursor_row = None;
                     v_mut.inspector_row = new_inspector_row;
-                    v_mut.view_df = Some(Arc::new(filtered));
+                    v_mut.view_df = Some(new_view);
                     v_mut.grouped_df = new_grouped_df;
                     v_mut.dirty = false;
                     self.scroll_to_row = None;
@@ -1271,46 +1160,19 @@ impl TimelineApp {
         self.popup_distinct_vals.clear();
         self.popup_search.clear();
 
-        let Some(base_lf) = self.build_filtered_lazyframe(Some(col_name)) else {
+        let Some(raw) = self.raw_df.clone() else {
             return;
         };
-
-        if let Ok(gdf) = base_lf
-            .group_by([col(col_name).cast(DataType::String).fill_null(lit(""))])
-            .agg([len().alias("Count")])
-            .sort(
-                ["Count"],
-                SortMultipleOptions::default().with_order_descending(true),
-            )
-            .limit(500)
-            .collect()
-        {
-            let cols = gdf.get_columns();
-            if cols.len() >= 2 {
-                let count_u32 = cols[1].u32().ok();
-                for i in 0..gdf.height() {
-                    let val = get_cell_cow(&cols[0], i)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_default();
-                    let count = count_u32
-                        .and_then(|ca| ca.get(i))
-                        .or_else(|| {
-                            cols[1]
-                                .get(i)
-                                .ok()
-                                .and_then(|v| v.to_string().parse::<u32>().ok())
-                        })
-                        .unwrap_or(0);
-                    self.popup_distinct_vals.push((val, count));
-                }
-            }
+        if let Ok(opt_ids) = self.compute_filtered_row_ids(Some(col_name), false) {
+            self.popup_distinct_vals =
+                engine::compute_distinct_counts(&raw, opt_ids.as_deref(), col_name, Some(500));
         }
     }
 
     /// Exports all unique non-empty values (without counters) for `col_name` in the current view,
     /// respecting any active search term in the Unique Values window.
     pub fn export_distinct_values(&mut self, col_name: &str) {
-        let Some(base_lf) = self.build_filtered_lazyframe(Some(col_name)) else {
+        let Some(raw) = self.raw_df.clone() else {
             return;
         };
 
@@ -1336,26 +1198,18 @@ impl TimelineApp {
             return;
         };
 
-        let Ok(gdf) = base_lf
-            .group_by([col(col_name).cast(DataType::String).fill_null(lit(""))])
-            .agg([len().alias("Count")])
-            .sort(
-                ["Count"],
-                SortMultipleOptions::default().with_order_descending(true),
-            )
-            .collect()
-        else {
-            self.log_error(format!(
-                "Failed to compute unique values for column '{}'",
-                col_name
-            ));
-            return;
+        let opt_ids = match self.compute_filtered_row_ids(Some(col_name), false) {
+            Ok(ids) => ids,
+            Err(e) => {
+                self.log_error(format!(
+                    "Failed to compute unique values for column '{}': {}",
+                    col_name, e
+                ));
+                return;
+            }
         };
 
-        let Some(val_col) = gdf.get_columns().first() else {
-            return;
-        };
-
+        let all_unique = engine::compute_distinct_counts(&raw, opt_ids.as_deref(), col_name, None);
         let search_lower = self.popup_search.to_lowercase();
         let is_csv_ext = path
             .extension()
@@ -1368,29 +1222,26 @@ impl TimelineApp {
                 let mut writer = BufWriter::new(file);
                 let mut exported_count = 0usize;
 
-                for i in 0..gdf.height() {
-                    let Some(val_cow) = get_cell_cow(val_col, i) else {
-                        continue;
-                    };
-                    if val_cow.is_empty() {
+                for (val_str, _) in &all_unique {
+                    if val_str.is_empty() {
                         continue;
                     }
-                    if !search_lower.is_empty() && !val_cow.to_lowercase().contains(&search_lower) {
+                    if !search_lower.is_empty() && !val_str.to_lowercase().contains(&search_lower) {
                         continue;
                     }
 
                     let write_res = if is_csv_ext
-                        && (val_cow.contains(',')
-                            || val_cow.contains('"')
-                            || val_cow.contains('\n')
-                            || val_cow.contains('\r'))
+                        && (val_str.contains(',')
+                            || val_str.contains('"')
+                            || val_str.contains('\n')
+                            || val_str.contains('\r'))
                     {
-                        writeln!(writer, "\"{}\"", val_cow.replace('"', "\"\""))
-                    } else if val_cow.contains('\n') || val_cow.contains('\r') {
-                        let single_line = val_cow.replace('\r', "").replace('\n', " ");
+                        writeln!(writer, "\"{}\"", val_str.replace('"', "\"\""))
+                    } else if val_str.contains('\n') || val_str.contains('\r') {
+                        let single_line = val_str.replace('\r', "").replace('\n', " ");
                         writeln!(writer, "{}", single_line)
                     } else {
-                        writeln!(writer, "{}", val_cow)
+                        writeln!(writer, "{}", val_str)
                     };
 
                     if let Err(e) = write_res {
@@ -1451,16 +1302,12 @@ impl TimelineApp {
         };
 
         let mut max_units = visual_width_units(col_name) + 10;
-        if let Some(series) = self
-            .view()
-            .view_df
-            .as_ref()
-            .and_then(|df| df.column(col_name).ok())
-        {
-            let sample_len = series.len().min(250);
-            for i in 0..sample_len {
-                if let Some(raw_cow) = get_cell_cow(series, i) {
-                    let disp = self.format_cell_text(col_name, &raw_cow);
+        if let Some(view) = self.view().view_df.as_ref() {
+            if let Some(series) = view.raw_table().column(col_name) {
+                let sample_len = view.height().min(250);
+                for i in 0..sample_len {
+                    let raw_s = view.cell(series, i);
+                    let disp = self.format_cell_text(col_name, raw_s);
                     max_units = max_units.max(visual_width_units(&disp));
                 }
             }
@@ -1473,9 +1320,9 @@ impl TimelineApp {
         self.save_view_settings();
     }
 
-    /// Exports the active view's rows and visible columns (plus `TAG` and `TAG_COMMENT`) to a CSV file.
+    /// Streams the active view's rows and visible columns (plus `TAG` and `TAG_COMMENT`) directly to a CSV file.
     pub fn export_csv(&mut self) {
-        let Some(target_df) = self.view().view_df.clone() else {
+        let Some(target_view) = self.view().view_df.clone() else {
             return;
         };
         let only_tagged = self.view().only_show_tagged;
@@ -1492,70 +1339,80 @@ impl TimelineApp {
             return;
         };
 
-        let tag_values: Vec<&str> = target_df
-            .column(INTERNAL_ID_COL)
-            .and_then(|c| c.u32())
-            .map(|ca| {
-                ca.into_iter()
-                    .map(|opt_id| {
-                        if opt_id.map_or(false, |id| self.tagged_rows.contains_key(&id)) {
-                            "TAGGED"
-                        } else {
-                            ""
+        let num_rows = target_view.height();
+        let has_any_comments = only_tagged
+            || (0..num_rows).any(|r| {
+                target_view
+                    .row_id(r)
+                    .and_then(|id| self.tagged_rows.get(&id))
+                    .is_some_and(|c| !c.is_empty())
+            });
+
+        let raw_table = target_view.raw_table();
+        let vis_cols: Vec<(&str, Option<&StringColumn>)> = self
+            .visible_columns
+            .iter()
+            .map(|c| (c.as_str(), raw_table.column(c)))
+            .collect();
+
+        match File::create(&path) {
+            Ok(file) => {
+                let mut wtr = csv::WriterBuilder::new()
+                    .from_writer(BufWriter::with_capacity(256 * 1024, file));
+
+                let mut header_fields: Vec<&str> = Vec::with_capacity(vis_cols.len() + 2);
+                header_fields.push("TAG");
+                if has_any_comments {
+                    header_fields.push("TAG_COMMENT");
+                }
+                for (name, _) in &vis_cols {
+                    header_fields.push(name);
+                }
+                if let Err(e) = wtr.write_record(&header_fields) {
+                    self.log_error(format!("CSV Header Write Error {:?}: {}", path, e));
+                    return;
+                }
+
+                let mut row_fields: Vec<String> = Vec::with_capacity(header_fields.len());
+                for r in 0..num_rows {
+                    row_fields.clear();
+                    let rid = target_view.row_id(r).unwrap_or(r as u32);
+                    if let Some(comment) = self.tagged_rows.get(&rid) {
+                        row_fields.push("TAGGED".to_string());
+                        if has_any_comments {
+                            row_fields.push(persistence::escape_tag_comment_single_line(comment));
                         }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    } else {
+                        row_fields.push(String::new());
+                        if has_any_comments {
+                            row_fields.push(String::new());
+                        }
+                    }
+                    for (_, col_opt) in &vis_cols {
+                        let cell_val = col_opt.map_or("", |c| c.get(rid as usize));
+                        row_fields.push(cell_val.to_string());
+                    }
+                    if let Err(e) = wtr.write_record(&row_fields) {
+                        self.log_error(format!("CSV Write Error {:?}: {}", path, e));
+                        return;
+                    }
+                }
 
-        let comment_values: Vec<String> = target_df
-            .column(INTERNAL_ID_COL)
-            .and_then(|c| c.u32())
-            .map(|ca| {
-                ca.into_iter()
-                    .map(|opt_id| {
-                        opt_id
-                            .and_then(|id| self.tagged_rows.get(&id))
-                            .map(|s| persistence::escape_tag_comment_single_line(s))
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let has_any_comments = comment_values.iter().any(|c| !c.is_empty());
-        let mut export_series: Vec<PolarsColumn> = Vec::with_capacity(self.visible_columns.len() + 2);
-        export_series.push(Series::new("TAG".into(), tag_values).into());
-        if has_any_comments || only_tagged {
-            export_series.push(Series::new("TAG_COMMENT".into(), comment_values).into());
-        }
-        for col_name in &self.visible_columns {
-            if let Ok(s) = target_df.column(col_name) {
-                export_series.push(s.clone());
-            }
-        }
-
-        match DataFrame::new(export_series) {
-            Ok(mut out_df) => match File::create(&path) {
-                Ok(mut file) => match CsvWriter::new(&mut file)
-                    .include_header(true)
-                    .finish(&mut out_df)
-                {
+                match wtr.flush() {
                     Ok(_) => {
                         let msg = format!(
                             "Exported {} rows ({} visible columns) to {:?}",
-                            out_df.height(),
+                            num_rows,
                             self.visible_columns.len(),
                             path
                         );
                         self.log_info(&msg);
                         self.status_msg = msg;
                     }
-                    Err(e) => self.log_error(format!("CSV Write Error {:?}: {}", path, e)),
-                },
-                Err(e) => self.log_error(format!("Export File Create Error {:?}: {}", path, e)),
-            },
-            Err(e) => self.log_error(format!("Export DataFrame Error: {}", e)),
+                    Err(e) => self.log_error(format!("CSV Flush Error {:?}: {}", path, e)),
+                }
+            }
+            Err(e) => self.log_error(format!("Export File Create Error {:?}: {}", path, e)),
         }
     }
 
@@ -1564,15 +1421,12 @@ impl TimelineApp {
         let Some(df) = self.view().view_df.clone() else {
             return false;
         };
-        let Some(id_series) = df.column(INTERNAL_ID_COL).ok().and_then(|s| s.u32().ok()) else {
-            return false;
-        };
 
         let selected_ids: Vec<u32> = self
             .view()
             .selected_rows
             .iter()
-            .filter_map(|&r_idx| id_series.get(r_idx))
+            .filter_map(|&r_idx| df.row_id(r_idx))
             .collect();
 
         if selected_ids.is_empty() {
@@ -1680,7 +1534,7 @@ impl TimelineApp {
             self.switch_to_view(2);
         }
 
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return need_recompute;
         }
 
@@ -1856,7 +1710,7 @@ impl TimelineApp {
                 ui.separator();
                 if ui.button("Select Working Folder...").clicked() {
                     self.select_tags_working_folder();
-                    ui.close_menu();
+                    ui.close();
                 }
                 if self.tags_working_dir.is_some()
                     && ui.button("Reset to Default (CSV Folder)").clicked()
@@ -1866,7 +1720,7 @@ impl TimelineApp {
                     self.log_info("Reset tags working folder to default CSV folder.");
                     self.status_msg =
                         "Tags working folder reset to default CSV folder.".to_string();
-                    ui.close_menu();
+                    ui.close();
                 }
             });
 
@@ -2039,7 +1893,7 @@ impl TimelineApp {
                     .clicked()
                 {
                     actions.new_frozen_count = Some(0);
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -2059,7 +1913,7 @@ impl TimelineApp {
                                 .clicked()
                             {
                                 actions.new_frozen_count = Some(idx + 1);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });
@@ -2075,7 +1929,7 @@ impl TimelineApp {
                         self.layout_epoch = self.layout_epoch.wrapping_add(1);
                         self.save_view_settings();
                         self.mark_views_with_global_search_dirty(actions);
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     let mut restore_idx = None;
@@ -2308,8 +2162,8 @@ impl TimelineApp {
     }
 
     /// Renders the bottom status bar with horizontal scroll controls, row counts, and selection count.
-    pub fn render_bottom_status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+    pub fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("bottom_panel").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let frozen_count = self.frozen_data_cols.min(self.visible_columns.len());
                 let scrollable_count = self.visible_columns.len().saturating_sub(frozen_count);
@@ -2710,19 +2564,19 @@ impl TimelineApp {
                 if pretty != raw_val {
                     if ui.button("Copy Displayed Value").clicked() {
                         ctx.copy_text(pretty.to_string());
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Copy Raw Value").clicked() {
                         ctx.copy_text(raw_val.to_string());
-                        ui.close_menu();
+                        ui.close();
                     }
                 } else if ui.button("Copy Cell Value").clicked() {
                     ctx.copy_text(raw_val.to_string());
-                    ui.close_menu();
+                    ui.close();
                 }
             } else if ui.button("Copy Cell Value").clicked() {
                 ctx.copy_text(raw_val.to_string());
-                ui.close_menu();
+                ui.close();
             }
 
             if ui.button(format!("Filter '{}' == Value", col_name)).clicked() {
@@ -2733,7 +2587,7 @@ impl TimelineApp {
                     actions.context_filter =
                         Some((col_name.to_string(), FilterOp::Equals, raw_val.to_string()));
                 }
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .button(format!("Exclude '{}' !~ Value", col_name))
@@ -2746,11 +2600,11 @@ impl TimelineApp {
                 };
                 actions.context_filter =
                     Some((col_name.to_string(), FilterOp::NotContains, pat));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("Global Search This Value").clicked() {
                 actions.context_global = Some(escape_regex_literal(raw_val));
-                ui.close_menu();
+                ui.close();
             }
         });
     }
@@ -2758,7 +2612,12 @@ impl TimelineApp {
     /// Renders the Row Inspector showing ALL columns (`self.all_columns`), even if hidden in the main grid.
     /// If pretty-print fails on any column of the inspected row, that column reverts to raw text and the
     /// Inspector's Pretty button becomes non-clickable and RED (only in the Inspector).
-    pub fn render_row_inspector(&mut self, ctx: &egui::Context, actions: &mut UiActions) {
+    pub fn render_row_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        actions: &mut UiActions,
+    ) {
         let Some(row_idx) = self.view().inspector_row else {
             return;
         };
@@ -2779,12 +2638,7 @@ impl TimelineApp {
         let show_ts_ms = self.view().show_ts_ms;
         let inspector_pretty = self.view().inspector_pretty;
 
-        let row_id = df
-            .column(INTERNAL_ID_COL)
-            .ok()
-            .and_then(|s| s.u32().ok())
-            .and_then(|ca| ca.get(row_idx))
-            .unwrap_or(row_idx as u32);
+        let row_id = df.row_id(row_idx).unwrap_or(row_idx as u32);
         let is_row_tagged = self.tagged_rows.contains_key(&row_id);
 
         // Pre-format visible fields first (in current grid column order), then hidden fields!
@@ -2808,14 +2662,12 @@ impl TimelineApp {
             .map(|c| (c, false))
             .chain(self.hidden_columns.iter().map(|c| (c, true)));
 
+        let raw_table = df.raw_table();
         for (col_name, is_hidden) in ordered_cols {
-            let Some(col_series) = df.column(col_name).ok() else {
+            let Some(col_series) = raw_table.column(col_name) else {
                 continue;
             };
-            let Some(raw_cow) = get_cell_cow(col_series, row_idx) else {
-                continue;
-            };
-            let raw_clean = raw_cow.into_owned();
+            let raw_clean = df.cell(col_series, row_idx).to_string();
             let mut pretty_failed = false;
 
             let pre_formatted = if let Some(&ts_order) = self
@@ -2882,10 +2734,10 @@ impl TimelineApp {
             }
         }
 
-        egui::SidePanel::right("row_inspector")
-            .default_width(480.0)
+        egui::Panel::right("row_inspector")
+            .default_size(480.0)
             .resizable(true)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading(format!("Row #{}", row_idx + 1));
                     if is_row_tagged {
@@ -3028,24 +2880,26 @@ impl TimelineApp {
     }
 
     /// Renders the sortable Grouped Summary pivot table panel when `group_by_cols` is non-empty.
-    pub fn render_group_summary_panel(&mut self, ctx: &egui::Context, actions: &mut UiActions) {
+    pub fn render_group_summary_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        actions: &mut UiActions,
+    ) {
         let Some(gdf) = self.view().grouped_df.clone() else {
             return;
         };
         let row_h = self.row_height(ctx);
-        egui::TopBottomPanel::top("group_summary_panel")
+        egui::Panel::top("group_summary_panel")
             .resizable(true)
-            .default_height(190.0)
-            .show(ctx, |ui| {
+            .default_size(190.0)
+            .show(ui, |ui| {
                 ui.strong(format!(
                     "Grouped Summary ({} unique groups — Click any column header to sort, or click a value to filter main grid)",
                     gdf.height()
                 ));
-                let g_cols: Vec<String> = gdf
-                    .get_column_names()
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
+                let mut g_cols: Vec<String> = gdf.group_cols.clone();
+                g_cols.push("Count".to_string());
 
                 TableBuilder::new(ui)
                     .striped(true)
@@ -3078,40 +2932,40 @@ impl TimelineApp {
                         h.col(|_ui| {});
                     })
                     .body(|body| {
-                        let series = gdf.get_columns();
                         body.rows(row_h, gdf.height(), |mut row| {
                             row.set_hovered(false);
                             let r_idx = row.index();
-                            for (c_idx, c_name) in g_cols.iter().enumerate() {
+                            let Some((vals, count)) = gdf.rows.get(r_idx) else {
+                                return;
+                            };
+                            for (c_idx, c_name) in gdf.group_cols.iter().enumerate() {
                                 row.col(|ui| {
-                                    if let Some(raw_cow) = get_cell_cow(&series[c_idx], r_idx) {
-                                        let disp_txt = if raw_cow.is_empty() {
-                                            "(Empty / Blank)".to_string()
+                                    let raw_s = vals.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                                    let disp_txt = if raw_s.is_empty() {
+                                        "(Empty / Blank)".to_string()
+                                    } else {
+                                        formatter::shape_bidi_and_rtlo(raw_s)
+                                    };
+                                    if ui.link(&disp_txt).clicked() {
+                                        let entry = self
+                                            .view_mut()
+                                            .column_filters
+                                            .entry(c_name.clone())
+                                            .or_default();
+                                        if raw_s.is_empty() {
+                                            entry.op = FilterOp::Regex;
+                                            entry.query = "^$".to_string();
                                         } else {
-                                            formatter::shape_bidi_and_rtlo(&raw_cow)
-                                        };
-                                        if c_name != "Count" {
-                                            if ui.link(&disp_txt).clicked() {
-                                                let entry = self
-                                                    .view_mut()
-                                                    .column_filters
-                                                    .entry(c_name.clone())
-                                                    .or_default();
-                                                if raw_cow.is_empty() {
-                                                    entry.op = FilterOp::Regex;
-                                                    entry.query = "^$".to_string();
-                                                } else {
-                                                    entry.op = FilterOp::Equals;
-                                                    entry.query = raw_cow.into_owned();
-                                                }
-                                                actions.trigger_recompute = true;
-                                            }
-                                        } else {
-                                            ui.strong(&disp_txt);
+                                            entry.op = FilterOp::Equals;
+                                            entry.query = raw_s.to_string();
                                         }
+                                        actions.trigger_recompute = true;
                                     }
                                 });
                             }
+                            row.col(|ui| {
+                                ui.strong(count.to_string());
+                            });
                             row.col(|_ui| {});
                         });
                     });
@@ -3253,13 +3107,18 @@ impl TimelineApp {
     }
 
     /// Renders the main unified `TableBuilder` grid with pinned right scrollbar and quantized 1-line scrolling.
-    pub fn render_main_grid(&mut self, ctx: &egui::Context, actions: &mut UiActions) {
+    pub fn render_main_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        actions: &mut UiActions,
+    ) {
         let row_h = self.row_height(ctx);
         let header_h = self.header_height();
         let cur_font_size = self.font_size;
         self.hovered_grid_col = None;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let Some(df) = self.view().view_df.clone() else {
                 ui.centered_and_justified(|ui| {
                     ui.heading("Drop a Forensic CSV / TSV / JSONL here, run `ostabex file`, or click 'Open'.");
@@ -3272,6 +3131,10 @@ impl TimelineApp {
             let frozen_count = self.frozen_data_cols.min(vis_len);
             let max_h_offset = vis_len.saturating_sub(frozen_count + 1);
             self.h_scroll_col = self.h_scroll_col.min(max_h_offset);
+
+            let table_style = ui.visuals().table;
+            let outer_row_stride =
+                row_h + table_style.cell_margin.sum().y + table_style.row_stroke.width;
 
             if ui.rect_contains_pointer(ui.max_rect()) {
                 ctx.input_mut(|i| {
@@ -3290,14 +3153,14 @@ impl TimelineApp {
                         self.layout_epoch = self.layout_epoch.wrapping_add(1);
                     }
 
-                    if i.smooth_scroll_delta.y.abs() > 0.01 {
-                        let lines = (i.smooth_scroll_delta.y / row_h).round();
+                    if i.smooth_scroll_delta.y.abs() > 0.01 && outer_row_stride > 0.0 {
+                        let lines = (i.smooth_scroll_delta.y / outer_row_stride).round();
                         let snapped_lines = if lines == 0.0 {
                             i.smooth_scroll_delta.y.signum()
                         } else {
                             lines
                         };
-                        i.smooth_scroll_delta.y = snapped_lines * row_h;
+                        i.smooth_scroll_delta.y = snapped_lines * outer_row_stride;
                     }
                 });
             }
@@ -3310,10 +3173,10 @@ impl TimelineApp {
                 .chain((frozen_count + self.h_scroll_col)..vis_len)
                 .collect();
 
-            let id_series = df.column(INTERNAL_ID_COL).ok().and_then(|s| s.u32().ok());
-            let active_series: Vec<Option<&PolarsColumn>> = active_col_names
+            let raw_table = df.raw_table();
+            let active_series: Vec<Option<&StringColumn>> = active_col_names
                 .iter()
-                .map(|c| df.column(c).ok())
+                .map(|c| raw_table.column(c))
                 .collect();
 
             let highlight_terms = if self.pending_debounce_until.is_some() {
@@ -3341,7 +3204,7 @@ impl TimelineApp {
                 let grid_layer_id = ui.layer_id();
 
                 let grid_full_rect = ui.available_rect_before_wrap();
-                let pointer_in_grid_x = if !ctx.memory(|m| m.any_popup_open())
+                let pointer_in_grid_x = if !egui::Popup::is_any_open(ctx)
                     && self.active_popup_col.is_none()
                     && self.file_open_error_modal.is_none()
                     && self.tag_write_error_modal.is_none()
@@ -3363,7 +3226,7 @@ impl TimelineApp {
                     .striped(true)
                     .resizable(true)
                     .vscroll(true)
-                    .drag_to_scroll(false)
+                    .drag_to_scroll(egui::scroll_area::DragScroll::Never)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .sense(egui::Sense::click())
@@ -3376,14 +3239,21 @@ impl TimelineApp {
 
                 builder = builder.column(Column::remainder());
 
+                let layout_changed = self.layout_epoch != self.applied_layout_epoch;
+                self.applied_layout_epoch = self.layout_epoch;
+
                 if let Some(target_row) = self.scroll_to_row.take() {
                     builder = builder.scroll_to_row(target_row, Some(egui::Align::Center));
                 } else if self.reset_vscroll_to_top {
+                    self.view_vscroll_offsets[self.active_view] = 0.0;
                     builder = builder.vertical_scroll_offset(0.0);
                     self.reset_vscroll_to_top = false;
+                } else if layout_changed {
+                    builder =
+                        builder.vertical_scroll_offset(self.view_vscroll_offsets[self.active_view]);
                 }
 
-                builder
+                let scroll_out = builder
                     .header(header_h, |mut header| {
                         header.col(|ui| {
                             ui.vertical_centered(|ui| {
@@ -3474,37 +3344,38 @@ impl TimelineApp {
                                 };
 
                                 if any_down {
-                                    egui::show_tooltip_at_pointer(
-                                        ctx,
+                                    egui::Tooltip::always_open(
+                                        ctx.clone(),
                                         grid_layer_id,
-                                        egui::Id::new("drag_col_tip"),
-                                        |ui| {
-                                            if delta_y > 35.0 {
-                                                ui.colored_label(
-                                                    Color32::from_rgb(255, 100, 100),
-                                                    format!("Release to Hide '{}'", drag_col_name),
-                                                );
-                                            } else if let Some(target_idx) = hovered_target {
-                                                let target_name = self
-                                                    .visible_columns
-                                                    .get(target_idx)
-                                                    .map(|s| s.as_str())
-                                                    .unwrap_or("");
-                                                ui.colored_label(
-                                                    active_col,
-                                                    format!(
-                                                        "Release to Move '{}' -> '{}'",
-                                                        drag_col_name, target_name
-                                                    ),
-                                                );
-                                            } else {
-                                                ui.label(format!(
-                                                    "Drop onto another column to move '{}' (or drag UP to hide)",
-                                                    drag_col_name
-                                                ));
-                                            }
-                                        },
-                                    );
+                                        egui::Id::unique("drag_col_tip"),
+                                        egui::PopupAnchor::Pointer,
+                                    )
+                                    .show(|ui| {
+                                        if delta_y > 35.0 {
+                                            ui.colored_label(
+                                                Color32::from_rgb(255, 100, 100),
+                                                format!("Release to Hide '{}'", drag_col_name),
+                                            );
+                                        } else if let Some(target_idx) = hovered_target {
+                                            let target_name = self
+                                                .visible_columns
+                                                .get(target_idx)
+                                                .map(|s| s.as_str())
+                                                .unwrap_or("");
+                                            ui.colored_label(
+                                                active_col,
+                                                format!(
+                                                    "Release to Move '{}' -> '{}'",
+                                                    drag_col_name, target_name
+                                                ),
+                                            );
+                                        } else {
+                                            ui.label(format!(
+                                                "Drop onto another column to move '{}' (or drag UP to hide)",
+                                                drag_col_name
+                                            ));
+                                        }
+                                    });
                                 } else {
                                     if delta_y > 35.0 {
                                         actions.col_to_hide = Some(drag_idx);
@@ -3521,61 +3392,82 @@ impl TimelineApp {
                         }
                     })
                     .body(|mut body| {
-                        // Same-frame zero-latency row selection: process primary click BEFORE `body.rows` calls `row.set_selected`!
-                        let mut handled_press_this_frame = false;
-                        if !ctx.memory(|m| m.any_popup_open())
+                        // Same-frame zero-latency row selection: process primary click BEFORE `body.rows` calls `row.set_selected`,
+                        // using `egui_extras 0.38`'s exact `TableBody` stride (`row_h + cell_margin.y + row_stroke`) and `body.max_rect()`.
+                        let (primary_pressed, primary_down, primary_double, pointer_pos, mods) =
+                            ctx.input(|i| {
+                                (
+                                    i.pointer.primary_pressed(),
+                                    i.pointer.primary_down(),
+                                    i.pointer
+                                        .button_double_clicked(egui::PointerButton::Primary),
+                                    i.pointer.interact_pos(),
+                                    i.modifiers,
+                                )
+                            });
+                        if !egui::Popup::is_any_open(ctx)
                             && self.active_popup_col.is_none()
                             && self.file_open_error_modal.is_none()
                             && self.tag_write_error_modal.is_none()
                             && !self.show_help
                             && !self.show_logs
+                            && self.dragged_col.is_none()
+                            && primary_pressed
                         {
-                            let (primary_pressed, primary_double, pointer_pos, mods) =
-                                ctx.input(|i| {
-                                    (
-                                        i.pointer.primary_pressed(),
-                                        i.pointer
-                                            .button_double_clicked(egui::PointerButton::Primary),
-                                        i.pointer.interact_pos(),
-                                        i.modifiers,
-                                    )
-                                });
-                            if primary_pressed {
-                                if let Some(pos) = pointer_pos {
-                                    let layout_rect = body.ui_mut().available_rect_before_wrap();
-                                    let spacing_x = body.ui_mut().spacing().item_spacing.x;
-                                    let data_x_min = layout_rect.left() + 32.0 + spacing_x;
-                                    let data_x_max = layout_rect.right() - 16.0;
+                            if let Some(pos) = pointer_pos {
+                                let visible_body_rect = body.max_rect();
+                                let tag_col_inner_w = body.widths().first().copied().unwrap_or(32.0);
+                                let (layout_rect, row_stride, tag_col_outer_w, contains_pt) = {
+                                    let body_ui = body.ui_mut();
+                                    let ts = body_ui.visuals().table;
+                                    let sep_w = ts
+                                        .resize_stroke
+                                        .unwrap_or(body_ui.visuals().widgets.noninteractive.bg_stroke)
+                                        .width;
+                                    let stride =
+                                        row_h + ts.cell_margin.sum().y + ts.row_stroke.width;
+                                    let tag_w = tag_col_inner_w + ts.cell_margin.sum().x + sep_w;
                                     let pt_rect =
                                         egui::Rect::from_center_size(pos, egui::vec2(2.0, 2.0));
-                                    if pos.y >= body_top_y
-                                        && pos.x >= data_x_min
-                                        && pos.x <= data_x_max
-                                        && body.ui_mut().rect_contains_pointer(pt_rect)
-                                    {
-                                        let rel_y = pos.y - layout_rect.top();
-                                        if rel_y >= 0.0 {
-                                            let clicked_idx = (rel_y / row_h).floor() as usize;
-                                            if clicked_idx < num_rows {
-                                                self.handle_row_click(clicked_idx, mods);
-                                                if primary_double {
-                                                    self.view_mut().inspector_row =
-                                                        Some(clicked_idx);
-                                                }
-                                                handled_press_this_frame = true;
-                                                ctx.request_repaint();
+                                    (
+                                        body_ui.available_rect_before_wrap(),
+                                        stride,
+                                        tag_w,
+                                        body_ui.rect_contains_pointer(pt_rect),
+                                    )
+                                };
+                                let data_x_min = visible_body_rect.left() + tag_col_outer_w;
+                                let data_x_max = visible_body_rect.right();
+                                if visible_body_rect.contains(pos)
+                                    && pos.x >= data_x_min
+                                    && pos.x <= data_x_max
+                                    && contains_pt
+                                    && row_stride > 0.0
+                                {
+                                    let rel_y = pos.y - layout_rect.top();
+                                    if rel_y >= 0.0 {
+                                        let clicked_idx = (rel_y / row_stride).floor() as usize;
+                                        if clicked_idx < num_rows {
+                                            self.handle_row_click(clicked_idx, mods);
+                                            if primary_double {
+                                                self.view_mut().inspector_row = Some(clicked_idx);
                                             }
+                                            self.press_handled_row = Some(clicked_idx);
+                                            ctx.request_repaint();
                                         }
                                     }
                                 }
                             }
                         }
+                        let suppress_release_row = if primary_down {
+                            self.press_handled_row
+                        } else {
+                            self.press_handled_row.take()
+                        };
 
                         body.rows(row_h, num_rows, |mut row| {
                             let row_idx = row.index();
-                            let row_id = id_series
-                                .and_then(|s| s.get(row_idx))
-                                .unwrap_or(row_idx as u32);
+                            let row_id = df.row_id(row_idx).unwrap_or(row_idx as u32);
                             let is_tagged = self.tagged_rows.contains_key(&row_id);
 
                             row.set_hovered(false);
@@ -3608,15 +3500,13 @@ impl TimelineApp {
                                     let Some(col_ref) = active_series[slot_i] else {
                                         return;
                                     };
-                                    let Some(raw_cow) = get_cell_cow(col_ref, row_idx) else {
-                                        return;
-                                    };
-                                    let disp_text = self.format_cell_text(col_name, &raw_cow);
+                                    let raw_s = df.cell(col_ref, row_idx);
+                                    let disp_text = self.format_cell_text(col_name, raw_s);
 
                                     let base_color = if is_tagged {
                                         tagged_text_col
                                     } else {
-                                        formatter::cell_color(col_name, &raw_cow, self.dark_mode)
+                                        formatter::cell_color(col_name, raw_s, self.dark_mode)
                                             .unwrap_or(default_text_col)
                                     };
 
@@ -3648,24 +3538,36 @@ impl TimelineApp {
                                         &cell_resp,
                                         ctx,
                                         col_name,
-                                        &raw_cow,
+                                        raw_s,
                                         Some(&disp_text),
                                         actions,
                                     );
 
                                     if cell_resp.double_clicked() {
-                                        actions.clicked_row =
-                                            Some((row_idx, ctx.input(|i| i.modifiers), true));
-                                    } else if !handled_press_this_frame && cell_resp.clicked() {
+                                        if suppress_release_row == Some(row_idx) {
+                                            self.view_mut().inspector_row = Some(row_idx);
+                                        } else {
+                                            actions.clicked_row =
+                                                Some((row_idx, ctx.input(|i| i.modifiers), true));
+                                        }
+                                    } else if suppress_release_row != Some(row_idx)
+                                        && cell_resp.clicked()
+                                    {
                                         actions.clicked_row =
                                             Some((row_idx, ctx.input(|i| i.modifiers), false));
                                     }
                                 });
 
                                 if col_resp.double_clicked() {
-                                    actions.clicked_row =
-                                        Some((row_idx, ctx.input(|i| i.modifiers), true));
-                                } else if !handled_press_this_frame && col_resp.clicked() {
+                                    if suppress_release_row == Some(row_idx) {
+                                        self.view_mut().inspector_row = Some(row_idx);
+                                    } else {
+                                        actions.clicked_row =
+                                            Some((row_idx, ctx.input(|i| i.modifiers), true));
+                                    }
+                                } else if suppress_release_row != Some(row_idx)
+                                    && col_resp.clicked()
+                                {
                                     actions.clicked_row =
                                         Some((row_idx, ctx.input(|i| i.modifiers), false));
                                 }
@@ -3673,14 +3575,20 @@ impl TimelineApp {
 
                             let (_, rem_resp) = row.col(|_ui| {});
                             if rem_resp.double_clicked() {
-                                actions.clicked_row =
-                                    Some((row_idx, ctx.input(|i| i.modifiers), true));
-                            } else if !handled_press_this_frame && rem_resp.clicked() {
+                                if suppress_release_row == Some(row_idx) {
+                                    self.view_mut().inspector_row = Some(row_idx);
+                                } else {
+                                    actions.clicked_row =
+                                        Some((row_idx, ctx.input(|i| i.modifiers), true));
+                                }
+                            } else if suppress_release_row != Some(row_idx) && rem_resp.clicked() {
                                 actions.clicked_row =
                                     Some((row_idx, ctx.input(|i| i.modifiers), false));
                             }
                         });
                     });
+                self.view_vscroll_offsets[self.active_view] =
+                    scroll_out.state.unclamped_offset().y;
             });
         });
     }
@@ -3768,14 +3676,20 @@ impl TimelineApp {
 // ============================================================================
 
 impl eframe::App for TimelineApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
         if self.startup_frames_rendered == 0 {
-            self.apply_theme_and_font(ctx);
+            self.apply_theme_and_font(&ctx);
         }
 
-        if let Some(path) =
-            ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-        {
+        if let Some(path) = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .first()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+        }) {
             self.load_file(path);
         }
 
@@ -3784,7 +3698,7 @@ impl eframe::App for TimelineApp {
         }
 
         let mut style_changed = false;
-        let trigger_recompute = self.handle_keyboard_navigation(ctx, &mut style_changed);
+        let trigger_recompute = self.handle_keyboard_navigation(&ctx, &mut style_changed);
 
         if let Some(deadline) = self.pending_debounce_until {
             let now = Instant::now();
@@ -3796,8 +3710,9 @@ impl eframe::App for TimelineApp {
             }
         }
 
-        let save_layout =
-            self.widths_dirty && ctx.input(|i| i.pointer.any_released()) && !self.header_signature.is_empty();
+        let save_layout = self.widths_dirty
+            && ctx.input(|i| i.pointer.any_released())
+            && !self.header_signature.is_empty();
 
         let mut actions = UiActions {
             trigger_recompute,
@@ -3806,23 +3721,23 @@ impl eframe::App for TimelineApp {
             ..Default::default()
         };
 
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+        egui::Panel::top("top_panel").show(ui, |ui| {
             self.render_top_toolbar(ui, &mut actions);
             self.render_time_slicer_bar(ui, &mut actions);
             self.render_group_by_bar(ui, &mut actions);
         });
 
-        self.render_bottom_status_bar(ctx);
-        self.render_help_modal(ctx);
-        self.render_logs_window(ctx);
-        self.render_tag_write_warning_modal(ctx);
-        self.render_file_open_error_modal(ctx);
-        self.render_distinct_popup(ctx, &mut actions);
-        self.render_row_inspector(ctx, &mut actions);
-        self.render_group_summary_panel(ctx, &mut actions);
-        self.render_main_grid(ctx, &mut actions);
+        self.render_bottom_status_bar(ui);
+        self.render_help_modal(&ctx);
+        self.render_logs_window(&ctx);
+        self.render_tag_write_warning_modal(&ctx);
+        self.render_file_open_error_modal(&ctx);
+        self.render_distinct_popup(&ctx, &mut actions);
+        self.render_row_inspector(ui, &ctx, &mut actions);
+        self.render_group_summary_panel(ui, &ctx, &mut actions);
+        self.render_main_grid(ui, &ctx, &mut actions);
 
-        self.apply_ui_actions(ctx, actions);
+        self.apply_ui_actions(&ctx, actions);
 
         if self.startup_frames_rendered == 0 {
             self.startup_frames_rendered = 1;
@@ -3839,20 +3754,22 @@ mod tests {
     use super::*;
 
     fn sample_app() -> TimelineApp {
-        let ids = Series::new(INTERNAL_ID_COL.into(), &[0u32, 1, 2, 3, 4]).into_column();
-        let hosts = Series::new("Host".into(), &["ws01", "srv01", "ws02", "srv01", "dc01"]).into_column();
-        let actions = Series::new(
-            "Action".into(),
-            &["login", "alert", "logout", "beacon", "audit"],
-        )
-        .into_column();
-        let df = Arc::new(DataFrame::new(vec![ids, hosts, actions]).unwrap());
+        let mut hosts = StringColumn::with_capacity("Host", 5, 32);
+        for v in ["ws01", "srv01", "ws02", "srv01", "dc01"] {
+            hosts.push(v);
+        }
+        let mut actions = StringColumn::with_capacity("Action", 5, 32);
+        for v in ["login", "alert", "logout", "beacon", "audit"] {
+            actions.push(v);
+        }
+        let table = Arc::new(DataTable::new(vec![hosts, actions]).unwrap());
+        let view = Arc::new(TableView::full(Arc::clone(&table)));
 
         let mut app = TimelineApp::default();
-        app.raw_df = Some(Arc::clone(&df));
+        app.raw_df = Some(table);
         app.all_columns = vec!["Host".to_string(), "Action".to_string()];
         app.visible_columns = app.all_columns.clone();
-        app.views[0].view_df = Some(df);
+        app.views[0].view_df = Some(view);
         app
     }
 
@@ -3926,5 +3843,231 @@ mod tests {
         act2.col_swap = Some((3, 1));
         app.apply_ui_actions(&ctx, act2);
         assert_eq!(app.visible_columns, vec!["ColB", "ColD", "ColC", "ColA"]);
+    }
+
+    #[test]
+    fn test_horizontal_scroll_preserves_vertical_scroll_in_egui_038() {
+        let mut cols = Vec::new();
+        for c_i in 0..5 {
+            let name = format!("Col{}", c_i);
+            let mut sc = StringColumn::with_capacity(&name, 200, 2000);
+            for r in 0..200 {
+                sc.push(&format!("v_{}_{}", c_i, r));
+            }
+            cols.push(sc);
+        }
+        let table = Arc::new(DataTable::new(cols).unwrap());
+        let view = Arc::new(TableView::full(Arc::clone(&table)));
+
+        let mut app = TimelineApp::default();
+        app.raw_df = Some(table);
+        app.all_columns = (0..5).map(|i| format!("Col{}", i)).collect();
+        app.visible_columns = app.all_columns.clone();
+        app.frozen_data_cols = 1;
+        app.views[0].view_df = Some(view);
+
+        // Scroll vertically down to row 120
+        app.scroll_to_row = Some(120);
+
+        let ctx = egui::Context::default();
+        app.apply_theme_and_font(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 600.0),
+            )),
+            ..Default::default()
+        };
+
+        // Render 2 frames so `scroll_to_row(120)` settles `ScrollArea` offset
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                let mut actions = UiActions::default();
+                app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            });
+            out.textures_delta.clear();
+        }
+
+        // Now scroll horizontally (`h_scroll_col` 0 -> 1, incrementing `layout_epoch`)
+        app.h_scroll_col = 1;
+        app.layout_epoch = app.layout_epoch.wrapping_add(1);
+
+        // Render 2 frames and verify vertical ScrollArea offset is preserved (not reset to 0!)
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                let mut actions = UiActions::default();
+                app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            });
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(app.h_scroll_col, 1);
+        let v_offset = app.view_vscroll_offsets[app.active_view];
+        assert!(
+            v_offset > 1000.0,
+            "Expected vertical scroll offset > 1000px after horizontal scroll, got {}",
+            v_offset
+        );
+    }
+
+    #[test]
+    fn test_scalable_font_validation_and_multilingual_rendering() {
+        // Reject empty / stub / non-font payloads
+        assert!(!TimelineApp::is_valid_scalable_font(&[]));
+        assert!(!TimelineApp::is_valid_scalable_font(b"not_a_real_font_header_123456"));
+
+        // Verify `.otf` OpenType CFF validation if system URW font is present
+        let sample_otf = std::path::Path::new("/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf");
+        if sample_otf.exists() {
+            let bytes = std::fs::read(sample_otf).unwrap();
+            assert!(TimelineApp::is_valid_scalable_font(&bytes));
+        }
+
+        // Verify `configure_multilingual_fonts` + layout of Cyrillic, shaped Arabic, and CJK in egui 0.38
+        let ctx = egui::Context::default();
+        let mut app = TimelineApp::default();
+        app.configure_multilingual_fonts(&ctx);
+        app.apply_theme_and_font(&ctx);
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            ui.label("Cyrillic: Привет мир");
+            ui.label(formatter::shape_bidi_and_rtlo("Arabic: سلام"));
+            ui.label("CJK: 取证分析");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_scrolled_row_press_hold_and_release_select_exact_same_row() {
+        let mut sc = StringColumn::with_capacity("Message", 300, 4000);
+        for r in 0..300 {
+            sc.push(&format!("event_row_{}", r));
+        }
+        let table = Arc::new(DataTable::new(vec![sc]).unwrap());
+        let view = Arc::new(TableView::full(Arc::clone(&table)));
+
+        let mut app = TimelineApp::default();
+        app.raw_df = Some(table);
+        app.all_columns = vec!["Message".to_string()];
+        app.visible_columns = app.all_columns.clone();
+        app.views[0].view_df = Some(view);
+
+        // Scroll deeply down the table (row 150 centered) so any row_stride mismatch amplifies immediately
+        app.scroll_to_row = Some(150);
+
+        let ctx = egui::Context::default();
+        app.apply_theme_and_font(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(base_input.clone(), |ui| {
+                let mut actions = UiActions::default();
+                app.render_main_grid(ui, &ctx.clone(), &mut actions);
+                app.apply_ui_actions(&ctx.clone(), actions);
+            });
+            out.textures_delta.clear();
+        }
+
+        // Click a point well inside the visible data body while holding the button down (`pressed: true`)
+        let click_pos = egui::pos2(160.0, 320.0);
+        let mut press_input = base_input.clone();
+        press_input.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(press_input, |ui| {
+            let mut actions = UiActions::default();
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            app.apply_ui_actions(&ctx.clone(), actions);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(app.view().selected_rows.len(), 1);
+        let row_on_press = *app.view().selected_rows.iter().next().unwrap();
+
+        // Now release the left mouse button (`pressed: false`) at the exact same position:
+        // egui's own cell widget click fires here — it MUST agree with `row_on_press` (zero 10-line jump)!
+        app.press_handled_row = None; // allow egui's release widget hit-test to report its actual row!
+        let mut release_input = base_input.clone();
+        release_input.events = vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut out = ctx.run_ui(release_input, |ui| {
+            let mut actions = UiActions::default();
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            app.apply_ui_actions(&ctx.clone(), actions);
+        });
+        out.textures_delta.clear();
+
+        let row_on_release = *app.view().selected_rows.iter().next().unwrap();
+        assert_eq!(
+            row_on_press, row_on_release,
+            "Row selected on mouse press ({}) differed from actual egui row under cursor on release ({})",
+            row_on_press, row_on_release
+        );
+
+        // Also verify Ctrl+Click press + release does NOT double-toggle a row off on release!
+        let mut ctrl_press = base_input.clone();
+        let ctrl_mods = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let second_pos = egui::pos2(160.0, 360.0);
+        ctrl_press.events = vec![
+            egui::Event::ModifiersChanged(ctrl_mods),
+            egui::Event::PointerMoved(second_pos),
+            egui::Event::PointerButton {
+                pos: second_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: ctrl_mods,
+            },
+        ];
+        let mut out = ctx.run_ui(ctrl_press, |ui| {
+            let mut actions = UiActions::default();
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            app.apply_ui_actions(&ctx.clone(), actions);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.view().selected_rows.len(), 2);
+
+        let mut ctrl_release = base_input;
+        ctrl_release.events = vec![egui::Event::PointerButton {
+            pos: second_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: ctrl_mods,
+        }];
+        let mut out = ctx.run_ui(ctrl_release, |ui| {
+            let mut actions = UiActions::default();
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            app.apply_ui_actions(&ctx.clone(), actions);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            app.view().selected_rows.len(),
+            2,
+            "Ctrl+Click must keep second row selected on mouse release"
+        );
     }
 }

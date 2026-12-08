@@ -98,3 +98,18 @@ pub fn generate_ninjago_dfir_icon() -> Arc<IconData> {
         height: h as u32,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_procedural_icon_dimensions_and_alpha() {
+        let icon = generate_ninjago_dfir_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // Verify non-transparent pixels exist in center & magnifying glass
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+    }
+}

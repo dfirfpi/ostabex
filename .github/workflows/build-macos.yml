@@ -40,6 +40,11 @@ jobs:
       - name: Audit Cargo.lock for Vulnerabilities
         run: cargo audit
 
+      - name: Run Unit & UI Regression Tests
+        run: cargo test --locked
+        env:
+          CARGO_TERM_COLOR: always
+
       - name: Build Optimized Auditable Release Binary (macOS ARM64)
         run: cargo auditable build --release --locked --target aarch64-apple-darwin
         env:
