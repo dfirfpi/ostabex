@@ -1,6 +1,6 @@
 [package]
 name = "ostabex"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -15,6 +15,7 @@ rfd = "0.18"
 # Linux & macOS use lightweight OpenGL (glow) and native system allocator
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.38", default-features = false, features = [
+    "clipboard",
     "default_fonts",
     "glow",
     "wayland",
@@ -23,7 +24,12 @@ eframe = { version = "0.38", default-features = false, features = [
 
 # Windows uses DirectX 12 (eframe::wgpu) with OpenGL (glow) fallback and native OS allocator
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "glow", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "wgpu",
+] }
 
 [profile.release]
 lto = "thin"

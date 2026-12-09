@@ -560,24 +560,26 @@ pub fn sort_row_ids(
             })
             .collect();
 
-        fn slice_of<'a>(k: &'a TsSortKey, col_ref: &'a StringColumn) -> Option<&'a [u8]> {
-            match k {
-                TsSortKey::Empty => None,
-                TsSortKey::Canonical(arr) => Some(arr.as_slice()),
-                TsSortKey::RawFallback(r) => Some(col_ref.get(*r as usize).trim().as_bytes()),
+        keyed.par_sort_unstable_by(|(ka, ra), (kb, rb)| match (ka, kb) {
+            (TsSortKey::Canonical(sa), TsSortKey::Canonical(sb)) => {
+                let ord = if desc { sb.cmp(sa) } else { sa.cmp(sb) };
+                ord.then_with(|| ra.cmp(rb))
             }
-        }
-
-        keyed.par_sort_unstable_by(|(ka, ra), (kb, rb)| {
-            match (slice_of(ka, col_ref), slice_of(kb, col_ref)) {
-                (Some(sa), Some(sb)) => {
-                    let ord = if desc { sb.cmp(sa) } else { sa.cmp(sb) };
-                    ord.then_with(|| ra.cmp(rb))
-                }
-                (Some(_), None) => Ordering::Less, // Empty always last
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => ra.cmp(rb),
+            (TsSortKey::Canonical(_), TsSortKey::RawFallback(_) | TsSortKey::Empty) => {
+                Ordering::Less // Valid timestamps always precede unparseable/empty cells
             }
+            (TsSortKey::RawFallback(_) | TsSortKey::Empty, TsSortKey::Canonical(_)) => {
+                Ordering::Greater
+            }
+            (TsSortKey::RawFallback(r1), TsSortKey::RawFallback(r2)) => {
+                let sa = col_ref.get(*r1 as usize).trim().as_bytes();
+                let sb = col_ref.get(*r2 as usize).trim().as_bytes();
+                let ord = if desc { sb.cmp(sa) } else { sa.cmp(sb) };
+                ord.then_with(|| ra.cmp(rb))
+            }
+            (TsSortKey::RawFallback(_), TsSortKey::Empty) => Ordering::Less, // Empty always last
+            (TsSortKey::Empty, TsSortKey::RawFallback(_)) => Ordering::Greater,
+            (TsSortKey::Empty, TsSortKey::Empty) => ra.cmp(rb),
         });
 
         Some(keyed.into_iter().map(|(_, rid)| rid).collect())
@@ -888,6 +890,65 @@ mod tests {
         let asc_ts =
             sort_row_ids(&raw, None, "Timestamp", false, &num_cols, &ts_cols).unwrap();
         assert_eq!(asc_ts, vec![2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn test_multi_month_dmy_timestamp_sort_and_time_slicer_across_chunks() {
+        // Specifically exercises >4,096 rows (`par_chunks(4096)`) with `DD/MM/YYYY, HH:MM:SS.SSS`
+        // across different days, months, and years so raw lexical DD/MM order opposes chronological order!
+        let mut ts_col = StringColumn::with_capacity("Time", 4200, 4200 * 24);
+        // Row 0: newer December date with small day (`01/12/2026`)
+        ts_col.push("01/12/2026, 19:36:38.000");
+        // Rows 1..4150: older October/November dates with LARGER day numbers (`28/10/2026`, `19/11/2026`)
+        for i in 1..4150 {
+            if i % 2 == 0 {
+                ts_col.push("28/10/2026, 08:15:00.000");
+            } else {
+                ts_col.push("19/11/2026, 22:10:05.500");
+            }
+        }
+        // Row 4150: oldest 2025 entry with day `30` (`30/12/2025`)
+        ts_col.push("30/12/2025, 23:59:59.999");
+        // Row 4151: newest 2027 entry with day `02` (`02/01/2027`)
+        ts_col.push("02/01/2027, 00:00:01.000");
+        // Row 4152: empty cell (must stay at very end in both ASC and DESC)
+        ts_col.push("");
+
+        let raw = Arc::new(DataTable::new(vec![ts_col]).unwrap());
+        let ts_cols = formatter::detect_timestamp_columns(&raw, &["Time".to_string()]);
+        assert_eq!(ts_cols.get("Time"), Some(&TsDateOrder::DayFirst));
+
+        let asc = sort_row_ids(&raw, None, "Time", false, &HashSet::new(), &ts_cols).unwrap();
+        // Oldest must be row 4150 (`2025-12-30`), followed by all `2026-10-28`, all `2026-11-19`,
+        // then row 0 (`2026-12-01`), then row 4151 (`2027-01-02`), and finally empty row 4152!
+        assert_eq!(asc[0], 4150);
+        assert_eq!(asc[asc.len() - 3], 0);
+        assert_eq!(asc[asc.len() - 2], 4151);
+        assert_eq!(asc[asc.len() - 1], 4152);
+
+        let desc = sort_row_ids(&raw, None, "Time", true, &HashSet::new(), &ts_cols).unwrap();
+        assert_eq!(desc[0], 4151);
+        assert_eq!(desc[1], 0);
+        assert_eq!(desc[desc.len() - 2], 4150);
+        assert_eq!(desc[desc.len() - 1], 4152);
+
+        // Also verify Time Slicer (`row_matches` reused `ts_buf`) across >4,096 rows
+        let sliced = filter_row_ids(
+            &raw,
+            &HashMap::new(),
+            None,
+            "Time",
+            "2026-12-01",
+            "2026-12-31",
+            &ts_cols,
+            "",
+            &["Time".to_string()],
+            &HashMap::new(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sliced, vec![0]);
     }
 
     #[test]

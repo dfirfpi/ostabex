@@ -875,6 +875,7 @@ pub fn normalize_timestamp_with_order(raw: &str, show_ms: bool, prefer_day_first
 /// Writes the canonical `YYYY-MM-DD HH:MM:SS.SSS` sort/filter key into a reused `String` buffer with zero per-row allocations.
 #[inline]
 pub fn write_normalized_ts_sort_key(raw: &str, prefer_day_first: bool, out: &mut String) {
+    out.clear();
     let s = raw.trim();
     if is_already_canonical_ts(s, true) {
         out.push_str(s);

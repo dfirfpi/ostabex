@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.1]
+
+- Fixed `[TS]` chronological sorting and Time Slicer filtering across multi-row timelines by clearing the reused normalization buffer on entry in `write_normalized_ts_sort_key` and enforcing strict `TsSortKey` ordering (with multi-month/multi-chunk regression test).
+- Enabled OS clipboard integration (`eframe` `"clipboard"` feature across Linux X11/Wayland, Windows, and macOS) and fixed Row Inspector field-header right-click sensing so `"Copy Cell Value"`, `"Copy Displayed Value"`, `"Copy Raw Value"`, `"Copy All Logs"`, and `Ctrl+C`/`Ctrl+V` copy and paste directly with the system clipboard instead of an isolated in-app buffer.
+- Updated `serde`, `serde_core`, and `serde_derive` in `Cargo.lock` from yanked `1.0.229` to `1.0.230` (`cargo audit` passes with 0 vulnerabilities and 0 warnings).
+
 ## [1.2.0]
 
 - Upgraded UI and graphics dependencies to their latest releases (`eframe` / `egui` / `egui_extras` 0.38.0 with `skrifa` font engine, `glow` 0.17, `wgpu` 30.0.2) and trimmed unused default features (`egui_extras` MIME/loader bloat and separate direct `wgpu` pin).

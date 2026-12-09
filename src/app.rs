@@ -2827,8 +2827,10 @@ impl TimelineApp {
                                     );
                                 }
                             });
+                            let header_click_resp =
+                                header_resp.response.interact(egui::Sense::click());
                             Self::attach_cell_context_menu(
-                                &header_resp.response,
+                                &header_click_resp,
                                 ctx,
                                 &field.col_name,
                                 &field.raw_clean,
@@ -4069,5 +4071,124 @@ mod tests {
             2,
             "Ctrl+Click must keep second row selected on mouse release"
         );
+    }
+
+    #[test]
+    fn test_inspector_copy_cell_value_emits_clipboard_command() {
+        let mut sc = StringColumn::with_capacity("CommandLine", 2, 128);
+        sc.push("powershell.exe -enc SQBFAFgA");
+        sc.push("cmd.exe /c whoami");
+        let table = Arc::new(DataTable::new(vec![sc]).unwrap());
+        let view = Arc::new(TableView::full(Arc::clone(&table)));
+
+        let mut app = TimelineApp::default();
+        app.raw_df = Some(table);
+        app.all_columns = vec!["CommandLine".to_string()];
+        app.visible_columns = app.all_columns.clone();
+        app.views[0].view_df = Some(view);
+        app.views[0].inspector_row = Some(0);
+
+        let ctx = egui::Context::default();
+        app.apply_theme_and_font(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 600.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        // 1. Render initial frame so Row Inspector (`Panel::right`, default width 430 at x=770..1200) lays out field `TextEdit`
+        let mut out = ctx.run_ui(base_input.clone(), |ui| {
+            let mut actions = UiActions::default();
+            app.render_row_inspector(ui, &ctx.clone(), &mut actions);
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+        });
+        out.textures_delta.clear();
+        let field_pos = egui::pos2(900.0, 68.0);
+
+        // 2. Right-click (`PointerButton::Secondary` press frame, then release frame) on the Inspector field
+        let mut rclick_press = base_input.clone();
+        rclick_press.events = vec![
+            egui::Event::PointerMoved(field_pos),
+            egui::Event::PointerButton {
+                pos: field_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut rclick_release = base_input.clone();
+        rclick_release.events = vec![egui::Event::PointerButton {
+            pos: field_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        for inp in [rclick_press, rclick_release, base_input.clone()] {
+            let mut out = ctx.run_ui(inp, |ui| {
+                let mut actions = UiActions::default();
+                app.render_row_inspector(ui, &ctx.clone(), &mut actions);
+                app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Right-clicking Row Inspector field must open context menu"
+        );
+
+        let popup_rects: Vec<_> = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|l| l.order == egui::Order::Foreground || l.order == egui::Order::Tooltip)
+                .filter_map(|l| m.area_rect(l.id).map(|r| (l, r)))
+                .collect()
+        });
+        assert!(
+            !popup_rects.is_empty(),
+            "Expected visible Foreground popup rect, got none"
+        );
+        let (_, menu_rect) = popup_rects[0];
+        let copy_btn_pos = egui::pos2(menu_rect.left() + 30.0, menu_rect.top() + 36.0);
+        let mut lclick_press = base_input.clone();
+        lclick_press.events = vec![
+            egui::Event::PointerMoved(copy_btn_pos),
+            egui::Event::PointerButton {
+                pos: copy_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out_press = ctx.run_ui(lclick_press, |ui| {
+            let mut actions = UiActions::default();
+            app.render_row_inspector(ui, &ctx.clone(), &mut actions);
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+        });
+        out_press.textures_delta.clear();
+
+        let mut lclick_release = base_input;
+        lclick_release.events = vec![egui::Event::PointerButton {
+            pos: copy_btn_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut out = ctx.run_ui(lclick_release, |ui| {
+            let mut actions = UiActions::default();
+            app.render_row_inspector(ui, &ctx.clone(), &mut actions);
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+        });
+        out.textures_delta.clear();
+
+        let copied = out
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(t) => Some(t.as_str()),
+                _ => None,
+            });
+        assert_eq!(copied, Some("powershell.exe -enc SQBFAFgA"));
     }
 }
