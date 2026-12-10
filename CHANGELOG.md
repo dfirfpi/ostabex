@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.2]
+
+- Updated GitHub Actions release workflows (`build-linux.yml`, `build-windows.yml`, `build-macos.yml`) to package audited binaries as `.zip` archives (`ostabex-*.zip`) and populate the GitHub Release notes automatically from the matching `## [<version>]` section of `CHANGELOG.md`.
+- Fixed CSV `Export` so exported files contain only the visible timeline columns without injecting synthetic `TAG` or `TAG_COMMENT` columns.
+
 ## [1.2.1]
 
 - Fixed `[TS]` chronological sorting and Time Slicer filtering across multi-row timelines by clearing the reused normalization buffer on entry in `write_normalized_ts_sort_key` and enforcing strict `TsSortKey` ordering (with multi-month/multi-chunk regression test).

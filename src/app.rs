@@ -1320,7 +1320,38 @@ impl TimelineApp {
         self.save_view_settings();
     }
 
-    /// Streams the active view's rows and visible columns (plus `TAG` and `TAG_COMMENT`) directly to a CSV file.
+    /// Streams the active view's rows and visible data columns directly to `path` with zero synthetic `TAG` columns.
+    pub fn write_view_to_csv(&self, target_view: &TableView, path: &std::path::Path) -> Result<usize, String> {
+        let num_rows = target_view.height();
+        let raw_table = target_view.raw_table();
+        let vis_cols: Vec<(&str, Option<&StringColumn>)> = self
+            .visible_columns
+            .iter()
+            .map(|c| (c.as_str(), raw_table.column(c)))
+            .collect();
+
+        let file = File::create(path).map_err(|e| format!("Export File Create Error {:?}: {}", path, e))?;
+        let mut wtr = csv::WriterBuilder::new().from_writer(BufWriter::with_capacity(256 * 1024, file));
+
+        wtr.write_record(vis_cols.iter().map(|(name, _)| *name))
+            .map_err(|e| format!("CSV Header Write Error {:?}: {}", path, e))?;
+
+        for r in 0..num_rows {
+            let rid = target_view.row_id(r).unwrap_or(r as u32);
+            wtr.write_record(
+                vis_cols
+                    .iter()
+                    .map(|(_, col_opt)| col_opt.map_or("", |c| c.get(rid as usize))),
+            )
+            .map_err(|e| format!("CSV Write Error {:?}: {}", path, e))?;
+        }
+
+        wtr.flush()
+            .map_err(|e| format!("CSV Flush Error {:?}: {}", path, e))?;
+        Ok(num_rows)
+    }
+
+    /// Prompts for a destination file and exports the active view's rows and visible columns to CSV.
     pub fn export_csv(&mut self) {
         let Some(target_view) = self.view().view_df.clone() else {
             return;
@@ -1339,80 +1370,18 @@ impl TimelineApp {
             return;
         };
 
-        let num_rows = target_view.height();
-        let has_any_comments = only_tagged
-            || (0..num_rows).any(|r| {
-                target_view
-                    .row_id(r)
-                    .and_then(|id| self.tagged_rows.get(&id))
-                    .is_some_and(|c| !c.is_empty())
-            });
-
-        let raw_table = target_view.raw_table();
-        let vis_cols: Vec<(&str, Option<&StringColumn>)> = self
-            .visible_columns
-            .iter()
-            .map(|c| (c.as_str(), raw_table.column(c)))
-            .collect();
-
-        match File::create(&path) {
-            Ok(file) => {
-                let mut wtr = csv::WriterBuilder::new()
-                    .from_writer(BufWriter::with_capacity(256 * 1024, file));
-
-                let mut header_fields: Vec<&str> = Vec::with_capacity(vis_cols.len() + 2);
-                header_fields.push("TAG");
-                if has_any_comments {
-                    header_fields.push("TAG_COMMENT");
-                }
-                for (name, _) in &vis_cols {
-                    header_fields.push(name);
-                }
-                if let Err(e) = wtr.write_record(&header_fields) {
-                    self.log_error(format!("CSV Header Write Error {:?}: {}", path, e));
-                    return;
-                }
-
-                let mut row_fields: Vec<String> = Vec::with_capacity(header_fields.len());
-                for r in 0..num_rows {
-                    row_fields.clear();
-                    let rid = target_view.row_id(r).unwrap_or(r as u32);
-                    if let Some(comment) = self.tagged_rows.get(&rid) {
-                        row_fields.push("TAGGED".to_string());
-                        if has_any_comments {
-                            row_fields.push(persistence::escape_tag_comment_single_line(comment));
-                        }
-                    } else {
-                        row_fields.push(String::new());
-                        if has_any_comments {
-                            row_fields.push(String::new());
-                        }
-                    }
-                    for (_, col_opt) in &vis_cols {
-                        let cell_val = col_opt.map_or("", |c| c.get(rid as usize));
-                        row_fields.push(cell_val.to_string());
-                    }
-                    if let Err(e) = wtr.write_record(&row_fields) {
-                        self.log_error(format!("CSV Write Error {:?}: {}", path, e));
-                        return;
-                    }
-                }
-
-                match wtr.flush() {
-                    Ok(_) => {
-                        let msg = format!(
-                            "Exported {} rows ({} visible columns) to {:?}",
-                            num_rows,
-                            self.visible_columns.len(),
-                            path
-                        );
-                        self.log_info(&msg);
-                        self.status_msg = msg;
-                    }
-                    Err(e) => self.log_error(format!("CSV Flush Error {:?}: {}", path, e)),
-                }
+        match self.write_view_to_csv(&target_view, &path) {
+            Ok(num_rows) => {
+                let msg = format!(
+                    "Exported {} rows ({} visible columns) to {:?}",
+                    num_rows,
+                    self.visible_columns.len(),
+                    path
+                );
+                self.log_info(&msg);
+                self.status_msg = msg;
             }
-            Err(e) => self.log_error(format!("Export File Create Error {:?}: {}", path, e)),
+            Err(err) => self.log_error(err),
         }
     }
 
@@ -4190,5 +4159,33 @@ mod tests {
                 _ => None,
             });
         assert_eq!(copied, Some("powershell.exe -enc SQBFAFgA"));
+    }
+
+    #[test]
+    fn test_export_csv_excludes_synthetic_tag_columns() {
+        let mut c1 = StringColumn::with_capacity("Timestamp", 2, 64);
+        c1.push("2026-12-01 10:00:00");
+        c1.push("2026-12-01 10:05:00");
+        let mut c2 = StringColumn::with_capacity("Process", 2, 32);
+        c2.push("cmd.exe");
+        c2.push("powershell.exe");
+
+        let table = Arc::new(DataTable::new(vec![c1, c2]).unwrap());
+        let view = TableView::from_row_ids(Arc::clone(&table), vec![1]);
+
+        let mut app = TimelineApp::default();
+        app.all_columns = vec!["Timestamp".to_string(), "Process".to_string()];
+        app.visible_columns = app.all_columns.clone();
+        app.tagged_rows.insert(1, "Suspicious shell".to_string());
+
+        let out_path = std::env::temp_dir().join("ostabex_test_clean_export.csv");
+        let written = app.write_view_to_csv(&view, &out_path).unwrap();
+        assert_eq!(written, 1);
+
+        let content = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines, vec!["Timestamp,Process", "2026-12-01 10:05:00,powershell.exe"]);
     }
 }

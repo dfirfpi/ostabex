@@ -57,16 +57,18 @@ jobs:
           CARGO_TERM_COLOR: always
           RUSTFLAGS: "-C strip=symbols"
 
-      - name: Package & Audit Embedded Binary Metadata
+      - name: Package, Audit & Zip Release Binaries
         shell: bash
         run: |
           mkdir -p release_assets
           cp target/aarch64-apple-darwin/release/ostabex release_assets/ostabex-macos-arm64
           cp target/x86_64-apple-darwin/release/ostabex release_assets/ostabex-macos-x86_64
+          chmod +x release_assets/ostabex-macos-arm64 release_assets/ostabex-macos-x86_64
           cargo audit bin release_assets/ostabex-macos-arm64
           cargo audit bin release_assets/ostabex-macos-x86_64
+          (cd release_assets && zip -9 ostabex-macos-arm64.zip ostabex-macos-arm64 && zip -9 ostabex-macos-x86_64.zip ostabex-macos-x86_64)
 
-      - name: Upload Binaries to Draft Release & Auto-Publish When Complete
+      - name: Upload Zip Archives to Draft Release & Auto-Publish When Complete
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         shell: bash
         env:
@@ -75,10 +77,29 @@ jobs:
         run: |
           set -euo pipefail
 
+          VER="${TAG#v}"
+          awk -v ver="$VER" '
+            { sub(/[ \t\r]+$/, "") }
+            $0 == "## [" ver "]" || $0 == "## [v" ver "]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { lines[++n] = $0 }
+            END {
+              start = 1
+              while (start <= n && lines[start] == "") start++
+              end = n
+              while (end >= start && lines[end] == "") end--
+              for (i = start; i <= end; i++) print lines[i]
+            }
+          ' CHANGELOG.md > release_notes.md
+
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             sleep 5
             if ! gh release view "$TAG" >/dev/null 2>&1; then
-              gh release create "$TAG" --draft --title "$TAG" --generate-notes || true
+              if [ -s release_notes.md ]; then
+                gh release create "$TAG" --draft --title "$TAG" --notes-file release_notes.md || true
+              else
+                gh release create "$TAG" --draft --title "$TAG" --generate-notes || true
+              fi
             fi
           fi
 
@@ -89,11 +110,11 @@ jobs:
           fi
 
           for attempt in 1 2 3; do
-            if gh release upload "$TAG" release_assets/ostabex-macos-arm64 release_assets/ostabex-macos-x86_64 --clobber; then
+            if gh release upload "$TAG" release_assets/ostabex-macos-arm64.zip release_assets/ostabex-macos-x86_64.zip --clobber; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
-              echo "::error::Failed to upload macOS binaries to draft release $TAG."
+              echo "::error::Failed to upload macOS zip archives to draft release $TAG."
               exit 1
             fi
             sleep 5
@@ -101,7 +122,7 @@ jobs:
 
           ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name' | tr -d '\r')
           READY=true
-          for req in ostabex-linux-x86_64 ostabex-windows-x86_64.exe ostabex-macos-arm64 ostabex-macos-x86_64; do
+          for req in ostabex-linux-x86_64.zip ostabex-windows-x86_64.zip ostabex-macos-arm64.zip ostabex-macos-x86_64.zip; do
             if ! echo "$ASSETS" | grep -Fxq "$req"; then
               READY=false
               break
@@ -109,8 +130,12 @@ jobs:
           done
 
           if [ "$READY" = "true" ]; then
-            echo "All 4 release binaries are present — publishing release $TAG..."
-            gh release edit "$TAG" --draft=false --latest || true
+            echo "All 4 zipped release binaries are present — publishing release $TAG..."
+            if [ -s release_notes.md ]; then
+              gh release edit "$TAG" --notes-file release_notes.md --draft=false --latest || true
+            else
+              gh release edit "$TAG" --draft=false --latest || true
+            fi
           else
-            echo "Uploaded macOS binaries to draft release $TAG. Waiting for remaining OS builds."
+            echo "Uploaded macOS zip archives to draft release $TAG. Waiting for remaining OS builds."
           fi
