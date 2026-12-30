@@ -1,9 +1,13 @@
 # Changelog
 
-## [1.2.2]
+## [1.3.0]
 
+- Refactored the top toolbar for cleaner screen utilization by grouping file/column operations under a **`Main`** menu (`Open`, `Export`, `Tag Dir`, `Load Tags`, and `Hide Empty / Same-Value Columns`, plus `Ctrl+O` / `Ctrl+E` shortcuts) and grouping appearance, search delays, logs, and UI reset under a **`Settings`** menu (`Theme`, `Font` `10–16pt`, search auto-run delays, `Logs (N)`, and `Reset UI`).
+- Added configurable search auto-run debounce delays (`0–5000 ms` in `100 ms` increments) in `Settings` for both **Global Regex** (default `1000 ms`) and **Column Regex/Filters** (default `100 ms`, single setting across all columns), where `0 ms` disables live search while typing and waits for `Enter`.
+- Added **`Hide Empty / Same-Value Columns`** under `Main` to detect and hide blank or constant-value columns across the active view in near-$O(1)$ / parallel time without overwriting saved schema layouts.
+- Updated CSV **`Export`** to default to `<opened_filename>_export.csv` in the currently opened file's directory and export only visible timeline columns (excluding hidden columns and synthetic `TAG` / `TAG_COMMENT` columns).
+- Replaced plain-text `~/.ostabex_views.cfg` with a zero-crate JSON **`~/.ostabex.cfg`** configuration file persisting UI settings (`dark_mode`, `font_size`, and search debounce delays) alongside per-schema column layouts (excluding filter queries), with automatic one-time migration from legacy `~/.ostabex_views.cfg`.
 - Updated GitHub Actions release workflows (`build-linux.yml`, `build-windows.yml`, `build-macos.yml`) to package audited binaries as `.zip` archives (`ostabex-*.zip`) and populate the GitHub Release notes automatically from the matching `## [<version>]` section of `CHANGELOG.md`.
-- Fixed CSV `Export` so exported files contain only the visible timeline columns without injecting synthetic `TAG` or `TAG_COMMENT` columns.
 
 ## [1.2.1]
 

@@ -90,6 +90,29 @@ impl StringColumn {
         };
         &self.data[start as usize..end as usize]
     }
+
+    /// O(1) check returning true if every cell in this column across the entire file is empty or ASCII whitespace.
+    #[inline]
+    pub fn is_all_empty_or_whitespace(&self) -> bool {
+        !self.data.bytes().any(|b| !b.is_ascii_whitespace())
+    }
+
+    /// Near-O(1) check returning true if all `len()` (`>= 2`) rows contain the exact same string value.
+    pub fn is_constant_across_all_rows(&self) -> bool {
+        let n = self.len();
+        if n < 2 {
+            return false;
+        }
+        let first = self.get(0);
+        // Instant O(1) total byte-length rejection: if every row equals `first`, total UTF-8 bytes MUST equal `n * first.len()`!
+        if self.data.len() != n.saturating_mul(first.len()) {
+            return false;
+        }
+        if first.is_empty() {
+            return true;
+        }
+        (1..n).into_par_iter().all(|r| self.get(r) == first)
+    }
 }
 
 /// Immutable in-memory columnar timeline table shared across all views via `Arc<DataTable>`.
@@ -190,6 +213,41 @@ impl TableView {
             Some(rid) => col.get(rid as usize),
             None => "",
         }
+    }
+
+    /// Returns the subset of `candidate_cols` (preserving order) whose cells in this view are either:
+    /// - all empty / whitespace (`height >= 1`), OR
+    /// - all identical (`height >= 2`, avoiding false constant matches on 1-row views).
+    pub fn find_empty_or_constant_columns(&self, candidate_cols: &[String]) -> Vec<String> {
+        let n = self.height();
+        if n == 0 {
+            return Vec::new();
+        }
+        candidate_cols
+            .par_iter()
+            .filter(|col_name| {
+                let Some(col) = self.table.column(col_name) else {
+                    return false;
+                };
+                match &self.row_ids {
+                    None => col.is_all_empty_or_whitespace() || col.is_constant_across_all_rows(),
+                    Some(ids) => {
+                        let all_empty = ids
+                            .iter()
+                            .all(|&rid| col.get(rid as usize).trim().is_empty());
+                        if all_empty {
+                            return true;
+                        }
+                        if n < 2 {
+                            return false;
+                        }
+                        let first = col.get(ids[0] as usize);
+                        ids[1..].iter().all(|&rid| col.get(rid as usize) == first)
+                    }
+                }
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -968,5 +1026,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(grouped.height(), 4);
+    }
+
+    #[test]
+    fn test_find_empty_or_constant_columns_and_single_row_guard() {
+        let mut c_vary = StringColumn::with_capacity("Varying", 3, 32);
+        let mut c_empty = StringColumn::with_capacity("AllEmpty", 3, 8);
+        let mut c_ws = StringColumn::with_capacity("WhitespaceOnly", 3, 8);
+        let mut c_const = StringColumn::with_capacity("SameHost", 3, 32);
+
+        for (v, ws) in [("ev1", ""), ("ev2", "   "), ("ev3", "\t")] {
+            c_vary.push(v);
+            c_empty.push_empty();
+            c_ws.push(ws);
+            c_const.push("DC01.corp.local");
+        }
+
+        let cols = vec![
+            "Varying".to_string(),
+            "AllEmpty".to_string(),
+            "WhitespaceOnly".to_string(),
+            "SameHost".to_string(),
+        ];
+        let raw = Arc::new(DataTable::new(vec![c_vary, c_empty, c_ws, c_const]).unwrap());
+
+        // 1. Full 3-row view: AllEmpty, WhitespaceOnly, and SameHost are detected; Varying stays
+        let full_view = TableView::full(Arc::clone(&raw));
+        assert_eq!(
+            full_view.find_empty_or_constant_columns(&cols),
+            vec![
+                "AllEmpty".to_string(),
+                "WhitespaceOnly".to_string(),
+                "SameHost".to_string()
+            ]
+        );
+
+        // 2. Single-row filtered view (`height == 1`): ONLY truly empty/whitespace columns match
+        //    (non-empty columns like Varying and SameHost must NOT be treated as "same-value" on 1 row!)
+        let single_row_view = TableView::from_row_ids(Arc::clone(&raw), vec![0]);
+        assert_eq!(
+            single_row_view.find_empty_or_constant_columns(&cols),
+            vec!["AllEmpty".to_string(), "WhitespaceOnly".to_string()]
+        );
     }
 }

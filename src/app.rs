@@ -1,12 +1,12 @@
 use crate::engine::{self, DataTable, StringColumn, TableView};
 use crate::formatter;
 use crate::loader;
-use crate::persistence;
+use crate::persistence::{self, AppConfig, SchemaLayout};
 use crate::types::{
-    escape_regex_literal, DetectedFileFormat, FilterOp, TsDateOrder, UiActions, ViewSlot, APP_NAME,
-    APP_VERSION, DEFAULT_FONT_SIZE, FILTER_DEBOUNCE_MS, FONT_SIZE_OPTIONS,
-    GLOBAL_REGEX_DEBOUNCE_MS, MAX_FONT_SIZE, MAX_LOG_ENTRIES, MAX_TAG_COMMENT_CHARS, MIN_FONT_SIZE,
-    NUM_VIEWS,
+    escape_regex_literal, quantize_debounce_ms, DetectedFileFormat, FilterOp, TsDateOrder,
+    UiActions, ViewSlot, APP_NAME, APP_VERSION, DEBOUNCE_STEP_MS, DEFAULT_COL_FILTER_DEBOUNCE_MS,
+    DEFAULT_FONT_SIZE, DEFAULT_GLOBAL_REGEX_DEBOUNCE_MS, FONT_SIZE_OPTIONS, MAX_DEBOUNCE_MS,
+    MAX_FONT_SIZE, MAX_LOG_ENTRIES, MAX_TAG_COMMENT_CHARS, MIN_FONT_SIZE, NUM_VIEWS,
 };
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, TextStyle,
@@ -24,9 +24,13 @@ pub struct TimelineApp {
     pub pending_window_title: Option<String>,
     pub raw_df: Option<Arc<DataTable>>,
 
-    // Theme & Dynamic Font Scaling (10pt - 16pt)
+    // Theme, Dynamic Font Scaling (10pt - 16pt), Search Debounce (0..=5000ms) & Persistent Config
     pub dark_mode: bool,
     pub font_size: f32,
+    pub global_regex_debounce_ms: u64,
+    pub col_filter_debounce_ms: u64,
+    pub app_config: AppConfig,
+    pub persist_to_disk: bool,
 
     // Global Column & Layout State
     pub header_signature: String,
@@ -69,6 +73,7 @@ pub struct TimelineApp {
     pub detected_profile: String,
     pub status_msg: String,
     pub pending_debounce_until: Option<Instant>,
+    pub unapplied_filter_edits: bool,
 
     // Interactive Gesture & Popup State
     pub dragged_col: Option<(usize, egui::Pos2)>,
@@ -89,6 +94,10 @@ impl Default for TimelineApp {
             raw_df: None,
             dark_mode: true,
             font_size: DEFAULT_FONT_SIZE,
+            global_regex_debounce_ms: DEFAULT_GLOBAL_REGEX_DEBOUNCE_MS,
+            col_filter_debounce_ms: DEFAULT_COL_FILTER_DEBOUNCE_MS,
+            app_config: AppConfig::default(),
+            persist_to_disk: false,
             header_signature: String::new(),
             all_columns: Vec::new(),
             visible_columns: Vec::new(),
@@ -123,6 +132,7 @@ impl Default for TimelineApp {
             detected_profile: String::new(),
             status_msg: String::new(),
             pending_debounce_until: None,
+            unapplied_filter_edits: false,
             dragged_col: None,
             press_handled_row: None,
             hovered_grid_col: None,
@@ -140,6 +150,26 @@ impl Default for TimelineApp {
 // ============================================================================
 
 impl TimelineApp {
+    /// Initializes `TimelineApp` by loading `~/.ostabex.cfg` (or migrating `~/.ostabex_views.cfg` on first run).
+    pub fn from_disk_config() -> Self {
+        let json_path = persistence::config_file_path();
+        let legacy_path = persistence::legacy_views_config_file_path();
+        let (cfg, notice) = persistence::load_or_migrate_config_from_paths(&json_path, &legacy_path);
+        let mut app = Self {
+            dark_mode: cfg.dark_mode,
+            font_size: cfg.font_size,
+            global_regex_debounce_ms: cfg.global_regex_debounce_ms,
+            col_filter_debounce_ms: cfg.col_filter_debounce_ms,
+            app_config: cfg,
+            persist_to_disk: true,
+            ..Default::default()
+        };
+        if let Some(msg) = notice {
+            app.log_info(msg);
+        }
+        app
+    }
+
     /// Returns an immutable reference to the currently active `ViewSlot` (`View1`, `View2`, or `View3`).
     #[inline]
     pub fn view(&self) -> &ViewSlot {
@@ -462,11 +492,16 @@ impl TimelineApp {
         }
     }
 
-    /// Resets both font size (`13pt`) and theme (`Dark`) to their defaults (`Ctrl+0` / `Reset UI`).
+    /// Resets font size (`13pt`), theme (`Dark`), and search debounce delays (`1000ms` / `100ms`) to defaults (`Ctrl+0` / `Reset UI`).
     pub fn reset_appearance_to_defaults(&mut self) -> bool {
-        let changed = (self.font_size - DEFAULT_FONT_SIZE).abs() > 0.1 || !self.dark_mode;
+        let changed = (self.font_size - DEFAULT_FONT_SIZE).abs() > 0.1
+            || !self.dark_mode
+            || self.global_regex_debounce_ms != DEFAULT_GLOBAL_REGEX_DEBOUNCE_MS
+            || self.col_filter_debounce_ms != DEFAULT_COL_FILTER_DEBOUNCE_MS;
         self.font_size = DEFAULT_FONT_SIZE;
         self.dark_mode = true;
+        self.global_regex_debounce_ms = DEFAULT_GLOBAL_REGEX_DEBOUNCE_MS;
+        self.col_filter_debounce_ms = DEFAULT_COL_FILTER_DEBOUNCE_MS;
         changed
     }
 
@@ -651,150 +686,69 @@ impl TimelineApp {
         }
     }
 
-    /// Saves column visibility, order, widths, and lock count to plain-text `~/.ostabex_views.cfg`.
+    /// Syncs UI settings (`dark_mode`, `font_size`, debounce delays) into `app_config` and writes `~/.ostabex.cfg` if disk persistence is active.
+    pub fn save_app_config(&mut self) {
+        self.app_config.dark_mode = self.dark_mode;
+        self.app_config.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE).round();
+        self.global_regex_debounce_ms = quantize_debounce_ms(self.global_regex_debounce_ms);
+        self.col_filter_debounce_ms = quantize_debounce_ms(self.col_filter_debounce_ms);
+        self.app_config.global_regex_debounce_ms = self.global_regex_debounce_ms;
+        self.app_config.col_filter_debounce_ms = self.col_filter_debounce_ms;
+
+        if self.persist_to_disk {
+            let path = persistence::config_file_path();
+            if let Err(e) = persistence::save_app_config_to_path(&self.app_config, &path) {
+                self.log_warn(format!("Could not save config to {:?}: {}", path, e));
+            }
+        }
+    }
+
+    /// Saves column visibility, order, widths, and lock count (plus global UI settings) to JSON `~/.ostabex.cfg`.
     pub fn save_view_settings(&mut self) {
         if self.header_signature.is_empty() || self.all_columns.is_empty() {
             return;
         }
         self.widths_dirty = false;
-        let path = persistence::config_file_path();
-        let prefix = format!("{}|", self.header_signature);
-        let mut lines: Vec<String> = vec![
-            "# ostabex_views_v1 (plain-text column layouts: sig|visible_cols|hidden_cols|col_widths|frozen_cols)".to_string(),
-        ];
-
-        if let Ok(bytes) = std::fs::read(&path) {
-            if !bytes.contains(&0) {
-                if let Ok(content) = std::str::from_utf8(&bytes) {
-                    for line in content.lines() {
-                        if persistence::is_valid_views_cfg_line(line) && !line.starts_with(&prefix)
-                        {
-                            lines.push(line.replace('\x1f', ";"));
-                        }
-                    }
-                } else {
-                    self.log_warn(format!(
-                        "Ignored non-UTF8 content in {:?} and reinitializing plain-text config.",
-                        path
-                    ));
-                }
-            } else {
-                self.log_warn(format!(
-                    "Ignored binary content in {:?} and reinitializing plain-text config.",
-                    path
-                ));
-            }
-        }
-
-        let vis_str: Vec<String> = self
-            .visible_columns
-            .iter()
-            .map(|c| persistence::escape_cfg_item(c))
-            .collect();
-        let hid_str: Vec<String> = self
-            .hidden_columns
-            .iter()
-            .map(|c| persistence::escape_cfg_item(c))
-            .collect();
-        let widths_str: Vec<String> = self
-            .column_widths
-            .iter()
-            .map(|(k, v)| format!("{}:{:.1}", persistence::escape_cfg_item(k), v))
-            .collect();
-
-        lines.push(format!(
-            "{}|{}|{}|{}|{}",
-            self.header_signature,
-            vis_str.join(";"),
-            hid_str.join(";"),
-            widths_str.join(";"),
-            self.frozen_data_cols
-        ));
-
-        match File::create(&path) {
-            Ok(mut file) => {
-                for l in lines {
-                    let _ = writeln!(file, "{}", l);
-                }
-            }
-            Err(e) => {
-                self.log_warn(format!("Could not save view layout to {:?}: {}", path, e));
-            }
-        }
+        let layout = SchemaLayout {
+            visible_columns: self.visible_columns.clone(),
+            hidden_columns: self.hidden_columns.clone(),
+            column_widths: self.column_widths.clone(),
+            frozen_data_cols: self.frozen_data_cols,
+        };
+        self.app_config
+            .layouts
+            .insert(self.header_signature.clone(), layout);
+        self.save_app_config();
     }
 
-    /// Loads saved column layout for `header_signature` from validated plain-text `~/.ostabex_views.cfg`.
+    /// Loads saved column layout for `header_signature` from `self.app_config` (`~/.ostabex.cfg`).
     pub fn load_view_settings(&mut self) -> bool {
         if self.header_signature.is_empty() {
             return false;
         }
-        let cfg_path = persistence::config_file_path();
-        let Ok(bytes) = std::fs::read(&cfg_path) else {
+        let Some(saved) = self.app_config.layouts.get(&self.header_signature).cloned() else {
             return false;
         };
-        if bytes.contains(&0) {
-            self.log_warn(format!(
-                "Rejected {:?}: contains binary NUL bytes (expected plain-text config).",
-                cfg_path
-            ));
-            return false;
-        }
-        let Ok(content) = std::str::from_utf8(&bytes) else {
-            self.log_warn(format!(
-                "Rejected {:?}: invalid UTF-8 (expected plain-text config).",
-                cfg_path
-            ));
-            return false;
-        };
-        let prefix = format!("{}|", self.header_signature);
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if !persistence::is_valid_views_cfg_line(trimmed) {
-                self.log_warn(format!(
-                    "Skipped malformed line in {:?}: '{}'",
-                    cfg_path,
-                    trimmed.chars().take(60).collect::<String>()
-                ));
-                continue;
-            }
-            if !trimmed.starts_with(&prefix) {
-                continue;
-            }
-            let Some(parts) = persistence::split_views_cfg_fields(trimmed) else {
-                continue;
-            };
-            let saved_vis = persistence::split_cfg_items(parts[1]);
-            let saved_hid = persistence::split_cfg_items(parts[2]);
-
-            if !saved_vis.is_empty() && saved_vis.iter().all(|c| self.all_columns.contains(c)) {
-                self.visible_columns = saved_vis;
-                self.hidden_columns = saved_hid
-                    .into_iter()
-                    .filter(|c| self.all_columns.contains(c))
-                    .collect();
-
-                for kv in persistence::split_cfg_items(parts[3]) {
-                    if let Some((k, v_str)) = kv.rsplit_once(':') {
-                        if let Ok(w) = v_str.parse::<f32>() {
-                            self.column_widths.insert(k.to_string(), w.clamp(70.0, 1200.0));
-                        }
-                    }
+        if !saved.visible_columns.is_empty()
+            && saved
+                .visible_columns
+                .iter()
+                .all(|c| self.all_columns.contains(c))
+        {
+            self.visible_columns = saved.visible_columns;
+            self.hidden_columns = saved
+                .hidden_columns
+                .into_iter()
+                .filter(|c| self.all_columns.contains(c))
+                .collect();
+            for (k, w) in saved.column_widths {
+                if self.all_columns.contains(&k) {
+                    self.column_widths.insert(k, w.clamp(70.0, 1200.0));
                 }
-                if let Some(fc_str) = parts.get(4) {
-                    if let Ok(fc) = fc_str.parse::<usize>() {
-                        self.frozen_data_cols = fc.min(self.visible_columns.len());
-                    }
-                }
-                self.layout_epoch = self.layout_epoch.wrapping_add(1);
-                if trimmed.contains('\x1f') {
-                    self.save_view_settings();
-                }
-                return true;
             }
+            self.frozen_data_cols = saved.frozen_data_cols.min(self.visible_columns.len());
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+            return true;
         }
         false
     }
@@ -898,6 +852,7 @@ impl TimelineApp {
                 self.file_open_error_modal = None;
                 self.logged_pretty_errors.clear();
                 self.pending_debounce_until = None;
+                self.unapplied_filter_edits = false;
                 persistence::register_os_recent_file(&path);
 
                 self.header_signature = persistence::compute_header_signature(&orig_cols);
@@ -1114,6 +1069,7 @@ impl TimelineApp {
                     }
                 }
 
+                self.unapplied_filter_edits = false;
                 let v_mut = self.view_mut();
                 if had_selection && !new_selected_rows.is_empty() {
                     let target_cursor = new_cursor_row.or(first_selected_new_idx);
@@ -1351,22 +1307,107 @@ impl TimelineApp {
         Ok(num_rows)
     }
 
-    /// Prompts for a destination file and exports the active view's rows and visible columns to CSV.
+    /// Opens the OS file dialog to choose and load a CSV/TSV/JSONL timeline (`Main -> Open` / `Ctrl+O`).
+    pub fn open_file_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Forensic Timeline (CSV/TSV/JSONL)",
+                &["csv", "tsv", "txt", "jsonl", "ndjson"],
+            )
+            .add_filter("All Files (*)", &["*"])
+            .pick_file()
+        {
+            self.load_file(path);
+        }
+    }
+
+    /// Computes the default directory (opened file's folder) and `<opened_stem>_export.csv` filename for CSV exports.
+    pub fn default_export_target(&self) -> (Option<PathBuf>, String) {
+        if let Some(cur_path) = &self.current_csv_path {
+            let dir = cur_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from);
+            let stem = cur_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ostabex");
+            (dir, format!("{}_export.csv", stem))
+        } else {
+            (None, "ostabex_export.csv".to_string())
+        }
+    }
+
+    /// Hides all currently visible columns that are completely empty or contain the exact same value
+    /// across all rows of the active view (preserving at least 1 visible column and keeping `.ostabex.cfg` intact).
+    pub fn hide_empty_or_constant_columns(&mut self, actions: &mut UiActions) -> usize {
+        let Some(view) = self.view().view_df.clone() else {
+            return 0;
+        };
+        if view.height() == 0 || self.visible_columns.len() <= 1 {
+            self.status_msg = "No empty or same-value columns hidden.".to_string();
+            return 0;
+        }
+
+        let mut to_hide = view.find_empty_or_constant_columns(&self.visible_columns);
+        if to_hide.is_empty() {
+            self.status_msg =
+                "No empty or same-value columns found among visible columns.".to_string();
+            return 0;
+        }
+
+        // Never leave the grid with 0 visible columns
+        if to_hide.len() >= self.visible_columns.len() {
+            to_hide.remove(0);
+        }
+        if to_hide.is_empty() {
+            return 0;
+        }
+
+        let hide_set: HashSet<String> = to_hide.iter().cloned().collect();
+        self.visible_columns.retain(|c| !hide_set.contains(c));
+        for col in &to_hide {
+            if !self.hidden_columns.contains(col) {
+                self.hidden_columns.push(col.clone());
+            }
+        }
+        self.frozen_data_cols = self.frozen_data_cols.min(self.visible_columns.len());
+        let max_h = self
+            .visible_columns
+            .len()
+            .saturating_sub(self.frozen_data_cols + 1);
+        self.h_scroll_col = self.h_scroll_col.min(max_h);
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.mark_views_with_global_search_dirty(actions);
+
+        let hidden_count = to_hide.len();
+        let msg = format!(
+            "Hid {} empty/same-value column(s) — {} visible, {} hidden (restore via 'Hidden ({})' or 'Reset Layout')",
+            hidden_count,
+            self.visible_columns.len(),
+            self.hidden_columns.len(),
+            self.hidden_columns.len()
+        );
+        self.log_info(&msg);
+        self.status_msg = msg;
+        hidden_count
+    }
+
+    /// Prompts for a destination file (defaulting to `<opened_stem>_export.csv` in the opened file's folder)
+    /// and exports the active view's rows and visible columns to CSV.
     pub fn export_csv(&mut self) {
         let Some(target_view) = self.view().view_df.clone() else {
             return;
         };
-        let only_tagged = self.view().only_show_tagged;
-        let default_name = if only_tagged {
-            "ostabex_tagged_export.csv"
-        } else {
-            "ostabex_filtered_view.csv"
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(default_name)
-            .add_filter("CSV", &["csv"])
-            .save_file()
-        else {
+        let (default_dir, default_name) = self.default_export_target();
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("CSV", &["csv"]);
+        if let Some(dir) = default_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
             return;
         };
 
@@ -1459,6 +1500,14 @@ impl TimelineApp {
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
             self.show_help = !self.show_help;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.open_file_dialog();
+        }
+        if self.view().view_df.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::E))
+        {
+            self.export_csv();
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T))
             && self.toggle_tags_on_selection()
@@ -1633,76 +1682,105 @@ impl TimelineApp {
 // ============================================================================
 
 impl TimelineApp {
-    /// Renders the top control toolbar (File I/O, Tag Dir/Load, View1..3, Regex, TS Norm, Locked, Hidden, Theme, Font).
+    /// Renders the top control toolbar (`Main` menu, `View1..3`, `Regex:`, `Tagged`, `TS Norm`, `Pretty`, `Locked`, `Hidden`, `Reset Filters`, `Reset Layout`, `Settings` menu, `Help`).
     pub fn render_top_toolbar(&mut self, ui: &mut egui::Ui, actions: &mut UiActions) {
         let active_col = self.active_filter_color();
         let has_view_df = self.view().view_df.is_some();
 
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Forensic Timeline (CSV/TSV/JSONL)",
-                        &["csv", "tsv", "txt", "jsonl", "ndjson"],
-                    )
-                    .add_filter("All Files (*)", &["*"])
-                    .pick_file()
-                {
-                    self.load_file(path);
-                }
-            }
-
-            if has_view_df
-                && ui
-                    .button("Export")
-                    .on_hover_text("Exports current view (filtered rows and visible columns in current order) to CSV")
-                    .clicked()
-            {
-                self.export_csv();
-            }
-
-            let tag_dir_label = if self.tags_working_dir.is_some() {
-                RichText::new("Tag Dir*").color(active_col).strong()
+            let main_label = if self.tags_working_dir.is_some() {
+                RichText::new("Main*").color(active_col).strong()
             } else {
-                RichText::new("Tag Dir")
+                RichText::new("Main").strong()
             };
-            ui.menu_button(tag_dir_label, |ui| {
-                ui.label(RichText::new("Working folder for saving .ostabex_tags files:").weak());
-                if let Some(dir) = &self.tags_working_dir {
-                    ui.colored_label(active_col, format!("Active: {}", dir.display()));
-                } else {
-                    ui.weak("Default: Same folder as the opened CSV/TSV/JSONL file");
-                }
-                if let Some(sidecar) = self.tags_sidecar_path() {
-                    ui.weak(format!("Target file: {}", sidecar.display()));
-                }
-                ui.separator();
-                if ui.button("Select Working Folder...").clicked() {
-                    self.select_tags_working_folder();
-                    ui.close();
-                }
-                if self.tags_working_dir.is_some()
-                    && ui.button("Reset to Default (CSV Folder)").clicked()
+            ui.menu_button(main_label, |ui| {
+                ui.set_min_width(245.0);
+                if ui
+                    .button("Open... (Ctrl+O)")
+                    .on_hover_text("Open a CSV, TSV, or JSONL/NDJSON forensic timeline")
+                    .clicked()
                 {
-                    self.tags_working_dir = None;
-                    self.tag_write_warned = false;
-                    self.log_info("Reset tags working folder to default CSV folder.");
-                    self.status_msg =
-                        "Tags working folder reset to default CSV folder.".to_string();
+                    ui.close();
+                    self.open_file_dialog();
+                }
+
+                if ui
+                    .add_enabled(has_view_df, egui::Button::new("Export... (Ctrl+E)"))
+                    .on_hover_text(
+                        "Export active view's filtered rows and visible columns to <filename>_export.csv",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.export_csv();
+                }
+
+                ui.separator();
+
+                let tag_dir_label = if self.tags_working_dir.is_some() {
+                    RichText::new("Tag Dir*").color(active_col).strong()
+                } else {
+                    RichText::new("Tag Dir")
+                };
+                ui.menu_button(tag_dir_label, |ui| {
+                    ui.set_min_width(260.0);
+                    ui.label(
+                        RichText::new("Working folder for saving .ostabex_tags files:").weak(),
+                    );
+                    if let Some(dir) = &self.tags_working_dir {
+                        ui.colored_label(active_col, format!("Active: {}", dir.display()));
+                    } else {
+                        ui.weak("Default: Same folder as the opened CSV/TSV/JSONL file");
+                    }
+                    if let Some(sidecar) = self.tags_sidecar_path() {
+                        ui.weak(format!("Target file: {}", sidecar.display()));
+                    }
+                    ui.separator();
+                    if ui.button("Select Working Folder...").clicked() {
+                        self.select_tags_working_folder();
+                        ui.close();
+                    }
+                    if self.tags_working_dir.is_some()
+                        && ui.button("Reset to Default (CSV Folder)").clicked()
+                    {
+                        self.tags_working_dir = None;
+                        self.tag_write_warned = false;
+                        self.log_info("Reset tags working folder to default CSV folder.");
+                        self.status_msg =
+                            "Tags working folder reset to default CSV folder.".to_string();
+                        ui.close();
+                    }
+                });
+
+                if ui
+                    .add_enabled(has_view_df, egui::Button::new("Load Tags..."))
+                    .on_hover_text(
+                        "Apply an external .ostabex_tags file to the current timeline (verifies row numbers are within bounds)",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    if self.apply_external_tag_file() {
+                        actions.trigger_recompute = true;
+                    }
+                }
+
+                ui.separator();
+
+                if ui
+                    .add_enabled(
+                        has_view_df,
+                        egui::Button::new("Hide Empty / Same-Value Columns"),
+                    )
+                    .on_hover_text(
+                        "Hide all visible columns that are completely empty or contain the exact same value across the active view",
+                    )
+                    .clicked()
+                {
+                    actions.hide_empty_or_constant_cols = true;
                     ui.close();
                 }
             });
-
-            if has_view_df
-                && ui
-                    .button("Load Tags")
-                    .on_hover_text("Apply an external .ostabex_tags file to the current timeline (verifies row numbers are within bounds)")
-                    .clicked()
-            {
-                if self.apply_external_tag_file() {
-                    actions.trigger_recompute = true;
-                }
-            }
 
             ui.separator();
 
@@ -1743,17 +1821,26 @@ impl TimelineApp {
             } else {
                 ui.label("Regex:");
             }
+            let regex_tooltip = if self.global_regex_debounce_ms == 0 {
+                "Case-insensitive regex search across visible columns and tagged comments (auto-search disabled: press Enter to run)".to_string()
+            } else {
+                format!(
+                    "Case-insensitive regex search across visible columns and tagged comments (waits {} ms after typing or press Enter)",
+                    self.global_regex_debounce_ms
+                )
+            };
             let regex_resp = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.view_mut().global_search)
                         .desired_width(135.0),
                 )
-                .on_hover_text("Case-insensitive regex search across all visible columns and tagged event comments (waits 1s after typing or press Enter)");
+                .on_hover_text(regex_tooltip);
             if regex_resp.changed() {
                 actions.schedule_global_regex_debounce = true;
             }
             if regex_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.pending_debounce_until = None;
+                actions.schedule_global_regex_debounce = false;
                 actions.trigger_recompute = true;
             }
 
@@ -1952,6 +2039,7 @@ impl TimelineApp {
                 v.only_show_tagged = false;
                 self.active_popup_col = None;
                 self.pending_debounce_until = None;
+                self.unapplied_filter_edits = false;
                 actions.trigger_recompute = true;
             }
 
@@ -1973,52 +2061,187 @@ impl TimelineApp {
                     self.show_help = !self.show_help;
                 }
 
-                if ui
-                    .selectable_label(self.show_logs, format!("Logs ({})", self.app_logs.len()))
-                    .on_hover_text("Open bounded in-memory warning/error log buffer (max 200 entries)")
-                    .clicked()
-                {
-                    self.show_logs = !self.show_logs;
-                }
-
-                if ui
-                    .button("Reset UI")
-                    .on_hover_text("Reset font size (13pt) and theme/colors (Dark) to default (Ctrl+0)")
-                    .clicked()
-                    && self.reset_appearance_to_defaults()
-                {
-                    actions.style_changed = true;
-                }
-
-                let theme_btn = if self.dark_mode {
-                    "Theme: Dark"
+                let has_warn_or_err = self
+                    .app_logs
+                    .iter()
+                    .any(|e| e.contains("[ERROR]") || e.contains("[WARN]"));
+                let settings_label = if has_warn_or_err {
+                    RichText::new("Settings*")
+                        .color(Color32::from_rgb(245, 185, 70))
+                        .strong()
                 } else {
-                    "Theme: Light"
+                    RichText::new("Settings")
                 };
-                if ui
-                    .button(theme_btn)
-                    .on_hover_text("Toggle between Dark and Light theme")
-                    .clicked()
-                {
-                    self.dark_mode = !self.dark_mode;
-                    actions.style_changed = true;
-                }
 
-                egui::ComboBox::from_id_salt("font_size_dropdown")
-                    .width(78.0)
-                    .selected_text(format!("Font: {:.0}", self.font_size))
-                    .show_ui(ui, |ui| {
+                ui.menu_button(settings_label, |ui| {
+                    ui.set_min_width(305.0);
+                    ui.label(RichText::new("Appearance").strong());
+
+                    let theme_btn = if self.dark_mode {
+                        "Theme: Dark (click for Light)"
+                    } else {
+                        "Theme: Light (click for Dark)"
+                    };
+                    if ui.button(theme_btn).clicked() {
+                        self.dark_mode = !self.dark_mode;
+                        actions.style_changed = true;
+                        actions.save_config = true;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label("Font (pt):");
                         for &sz in &FONT_SIZE_OPTIONS {
-                            let label = if (sz - DEFAULT_FONT_SIZE).abs() < 0.1 {
-                                format!("{:.0} (Def)", sz)
+                            let is_cur = (self.font_size - sz).abs() < 0.1;
+                            let is_def = (sz - DEFAULT_FONT_SIZE).abs() < 0.1;
+                            let txt = if is_def {
+                                format!("{:.0}*", sz)
                             } else {
                                 format!("{:.0}", sz)
                             };
-                            if ui.selectable_value(&mut self.font_size, sz, label).changed() {
+                            if ui
+                                .selectable_label(is_cur, txt)
+                                .on_hover_text(if is_def {
+                                    "13pt (Default)"
+                                } else {
+                                    "Set application font size"
+                                })
+                                .clicked()
+                                && !is_cur
+                            {
+                                self.font_size = sz;
                                 actions.style_changed = true;
+                                actions.save_config = true;
                             }
                         }
                     });
+
+                    ui.separator();
+                    ui.label(RichText::new("Search Auto-Run Delay (0 = Enter only)").strong());
+
+                    // 1. Global Regex Debounce (0..=5000 ms, 100 ms step)
+                    let global_desc = if self.global_regex_debounce_ms == 0 {
+                        "Off (press Enter)".to_string()
+                    } else {
+                        format!("{} ms", self.global_regex_debounce_ms)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label("Global Regex:");
+                        ui.strong(global_desc);
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("-100")
+                            .on_hover_text("Decrease Global Regex delay by 100 ms")
+                            .clicked()
+                        {
+                            self.global_regex_debounce_ms =
+                                self.global_regex_debounce_ms.saturating_sub(DEBOUNCE_STEP_MS);
+                            actions.save_config = true;
+                        }
+                        let mut gms = self.global_regex_debounce_ms;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut gms, 0..=MAX_DEBOUNCE_MS)
+                                    .step_by(DEBOUNCE_STEP_MS as f64)
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            self.global_regex_debounce_ms = quantize_debounce_ms(gms);
+                            actions.save_config = true;
+                        }
+                        if ui
+                            .small_button("+100")
+                            .on_hover_text("Increase Global Regex delay by 100 ms (max 5000 ms)")
+                            .clicked()
+                        {
+                            self.global_regex_debounce_ms = (self.global_regex_debounce_ms
+                                + DEBOUNCE_STEP_MS)
+                                .min(MAX_DEBOUNCE_MS);
+                            actions.save_config = true;
+                        }
+                    });
+
+                    ui.add_space(2.0);
+
+                    // 2. Column Filters Debounce (0..=5000 ms, 100 ms step — 1 setting for all columns)
+                    let col_desc = if self.col_filter_debounce_ms == 0 {
+                        "Off (press Enter)".to_string()
+                    } else {
+                        format!("{} ms", self.col_filter_debounce_ms)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label("Column Regex/Filters:");
+                        ui.strong(col_desc);
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("-100")
+                            .on_hover_text("Decrease Column Filter delay by 100 ms")
+                            .clicked()
+                        {
+                            self.col_filter_debounce_ms =
+                                self.col_filter_debounce_ms.saturating_sub(DEBOUNCE_STEP_MS);
+                            actions.save_config = true;
+                        }
+                        let mut cms = self.col_filter_debounce_ms;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cms, 0..=MAX_DEBOUNCE_MS)
+                                    .step_by(DEBOUNCE_STEP_MS as f64)
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            self.col_filter_debounce_ms = quantize_debounce_ms(cms);
+                            actions.save_config = true;
+                        }
+                        if ui
+                            .small_button("+100")
+                            .on_hover_text("Increase Column Filter delay by 100 ms (max 5000 ms)")
+                            .clicked()
+                        {
+                            self.col_filter_debounce_ms = (self.col_filter_debounce_ms
+                                + DEBOUNCE_STEP_MS)
+                                .min(MAX_DEBOUNCE_MS);
+                            actions.save_config = true;
+                        }
+                    });
+
+                    ui.weak("0 ms disables live search while typing; press Enter to run.");
+                    ui.separator();
+
+                    let logs_text = format!("Logs ({})", self.app_logs.len());
+                    let logs_rich = if has_warn_or_err {
+                        RichText::new(logs_text)
+                            .color(Color32::from_rgb(245, 185, 70))
+                            .strong()
+                    } else {
+                        RichText::new(logs_text)
+                    };
+                    if ui
+                        .button(logs_rich)
+                        .on_hover_text(
+                            "Open bounded in-memory warning/error log buffer (max 200 entries)",
+                        )
+                        .clicked()
+                    {
+                        self.show_logs = !self.show_logs;
+                        ui.close();
+                    }
+
+                    if ui
+                        .button("Reset UI (Ctrl+0)")
+                        .on_hover_text(
+                            "Reset font size (13pt), theme (Dark), and search delays (1000ms / 100ms) to defaults",
+                        )
+                        .clicked()
+                        && self.reset_appearance_to_defaults()
+                    {
+                        actions.style_changed = true;
+                        actions.save_config = true;
+                    }
+                });
             });
         });
     }
@@ -2065,15 +2288,18 @@ impl TimelineApp {
             } else {
                 ui.label("From (>=):");
             }
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.view_mut().time_from)
-                        .hint_text("YYYY-MM-DD HH:MM:SS")
-                        .desired_width(165.0),
-                )
-                .changed()
-            {
+            let from_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.view_mut().time_from)
+                    .hint_text("YYYY-MM-DD HH:MM:SS")
+                    .desired_width(165.0),
+            );
+            if from_resp.changed() {
                 actions.schedule_debounced_recompute = true;
+            }
+            if from_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.pending_debounce_until = None;
+                actions.schedule_debounced_recompute = false;
+                actions.trigger_recompute = true;
             }
 
             if has_to {
@@ -2081,15 +2307,18 @@ impl TimelineApp {
             } else {
                 ui.label("To (<=):");
             }
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.view_mut().time_to)
-                        .hint_text("YYYY-MM-DD HH:MM:SS")
-                        .desired_width(165.0),
-                )
-                .changed()
-            {
+            let to_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.view_mut().time_to)
+                    .hint_text("YYYY-MM-DD HH:MM:SS")
+                    .desired_width(165.0),
+            );
+            if to_resp.changed() {
                 actions.schedule_debounced_recompute = true;
+            }
+            if to_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.pending_debounce_until = None;
+                actions.schedule_debounced_recompute = false;
+                actions.trigger_recompute = true;
             }
 
             if time_filter_active
@@ -2333,6 +2562,9 @@ impl TimelineApp {
                         ui.strong("Drag & Drop File");
                         ui.label("Drop any CSV, TSV, or JSONL onto the window to open it");
                         ui.end_row();
+                        ui.strong("Ctrl + O / Ctrl + E");
+                        ui.label("Open timeline file / Export active view (<filename>_export.csv)");
+                        ui.end_row();
                         ui.strong("Up / Down / PgUp / PgDn / Home / End");
                         ui.label("Navigate rows (Hold Shift to select range; syncs Inspector live)");
                         ui.end_row();
@@ -2385,9 +2617,14 @@ impl TimelineApp {
                     .striped(true)
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.strong("Top Menu 'Tag Dir' / 'Load Tags'");
+                        ui.strong("Top Menu 'Main'");
                         ui.label(
-                            "Set a writable working folder for .ostabex_tags files, or apply an external tag file (with row bounds check)",
+                            "Open, Export, Tag Dir, Load Tags, and 'Hide Empty / Same-Value Columns'",
+                        );
+                        ui.end_row();
+                        ui.strong("Top Menu 'Settings'");
+                        ui.label(
+                            "Theme, Font (10–16pt), Global & Column search delays (0–5000ms; 0 = Enter only), Logs, and Reset UI",
                         );
                         ui.end_row();
                         ui.strong("Top Menu 'View1' / 'View2' / 'View3'");
@@ -3048,6 +3285,7 @@ impl TimelineApp {
             });
 
             ui.horizontal(|ui| {
+                let col_debounce_ms = self.col_filter_debounce_ms;
                 let entry = self
                     .view_mut()
                     .column_filters
@@ -3064,14 +3302,25 @@ impl TimelineApp {
                         actions.trigger_recompute = true;
                     }
                 }
+                let col_tip = if col_debounce_ms == 0 {
+                    "Press Enter to apply filter (live search disabled in Settings)".to_string()
+                } else {
+                    format!("Waits {} ms after typing or press Enter", col_debounce_ms)
+                };
                 let mut edit = egui::TextEdit::singleline(&mut entry.query)
                     .hint_text("Filter...")
                     .desired_width(f32::INFINITY);
                 if has_text_filter {
                     edit = edit.text_color(active_col);
                 }
-                if ui.add(edit).changed() {
+                let edit_resp = ui.add(edit).on_hover_text(col_tip);
+                if edit_resp.changed() {
                     actions.schedule_debounced_recompute = true;
+                }
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.pending_debounce_until = None;
+                    actions.schedule_debounced_recompute = false;
+                    actions.trigger_recompute = true;
                 }
             });
         });
@@ -3092,7 +3341,7 @@ impl TimelineApp {
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(df) = self.view().view_df.clone() else {
                 ui.centered_and_justified(|ui| {
-                    ui.heading("Drop a Forensic CSV / TSV / JSONL here, run `ostabex file`, or click 'Open'.");
+                    ui.heading("Drop a Forensic CSV / TSV / JSONL here, run `ostabex file`, or click 'Main -> Open' (Ctrl+O).");
                 });
                 return;
             };
@@ -3150,11 +3399,12 @@ impl TimelineApp {
                 .map(|c| raw_table.column(c))
                 .collect();
 
-            let highlight_terms = if self.pending_debounce_until.is_some() {
-                Vec::new()
-            } else {
-                formatter::preparse_highlight_terms(&self.view().global_search)
-            };
+            let highlight_terms =
+                if self.pending_debounce_until.is_some() || self.unapplied_filter_edits {
+                    Vec::new()
+                } else {
+                    formatter::preparse_highlight_terms(&self.view().global_search)
+                };
             let has_global_q = !highlight_terms.is_empty();
 
             let default_text_col = if self.dark_mode {
@@ -3568,6 +3818,10 @@ impl TimelineApp {
     pub fn apply_ui_actions(&mut self, ctx: &egui::Context, mut actions: UiActions) {
         if actions.style_changed {
             self.apply_theme_and_font(ctx);
+            actions.save_config = true;
+        }
+        if actions.hide_empty_or_constant_cols {
+            self.hide_empty_or_constant_columns(&mut actions);
         }
         if let Some((r_idx, mods, is_double)) = actions.clicked_row {
             self.handle_row_click(r_idx, mods);
@@ -3627,15 +3881,30 @@ impl TimelineApp {
         }
         if actions.save_layout {
             self.save_view_settings();
+        } else if actions.save_config {
+            self.save_app_config();
         }
         if actions.schedule_global_regex_debounce {
-            self.pending_debounce_until =
-                Some(Instant::now() + Duration::from_millis(GLOBAL_REGEX_DEBOUNCE_MS));
+            if self.global_regex_debounce_ms == 0 {
+                self.pending_debounce_until = None;
+                self.unapplied_filter_edits = true;
+            } else {
+                self.pending_debounce_until = Some(
+                    Instant::now() + Duration::from_millis(self.global_regex_debounce_ms),
+                );
+            }
         } else if actions.schedule_debounced_recompute {
-            self.pending_debounce_until =
-                Some(Instant::now() + Duration::from_millis(FILTER_DEBOUNCE_MS));
+            if self.col_filter_debounce_ms == 0 {
+                self.pending_debounce_until = None;
+                self.unapplied_filter_edits = true;
+            } else {
+                self.pending_debounce_until = Some(
+                    Instant::now() + Duration::from_millis(self.col_filter_debounce_ms),
+                );
+            }
         }
         if actions.trigger_recompute {
+            self.pending_debounce_until = None;
             self.recompute_view();
             ctx.request_repaint();
         }
@@ -4187,5 +4456,223 @@ mod tests {
 
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines, vec!["Timestamp,Process", "2026-12-01 10:05:00,powershell.exe"]);
+    }
+
+    #[test]
+    fn test_default_export_target_and_visible_columns_only() {
+        let mut c1 = StringColumn::with_capacity("Timestamp", 2, 64);
+        c1.push("2026-12-01 10:00:00");
+        c1.push("2026-12-01 10:05:00");
+        let mut c2 = StringColumn::with_capacity("HiddenCol", 2, 32);
+        c2.push("secret1");
+        c2.push("secret2");
+        let mut c3 = StringColumn::with_capacity("Process", 2, 32);
+        c3.push("cmd.exe");
+        c3.push("powershell.exe");
+
+        let table = Arc::new(DataTable::new(vec![c1, c2, c3]).unwrap());
+        let view = TableView::full(Arc::clone(&table));
+
+        let mut app = TimelineApp::default();
+        app.current_csv_path = Some(PathBuf::from("/cases/host01/20261201_MFTECmd.csv"));
+        let (dir, fname) = app.default_export_target();
+        assert_eq!(dir, Some(PathBuf::from("/cases/host01")));
+        assert_eq!(fname, "20261201_MFTECmd_export.csv");
+
+        app.current_csv_path = Some(PathBuf::from("/tmp/events.jsonl"));
+        let (dir2, fname2) = app.default_export_target();
+        assert_eq!(dir2, Some(PathBuf::from("/tmp")));
+        assert_eq!(fname2, "events_export.csv");
+
+        // Export only visible columns (`Process`, `Timestamp` in custom grid order), excluding `HiddenCol`
+        app.all_columns = vec![
+            "Timestamp".to_string(),
+            "HiddenCol".to_string(),
+            "Process".to_string(),
+        ];
+        app.visible_columns = vec!["Process".to_string(), "Timestamp".to_string()];
+        app.hidden_columns = vec!["HiddenCol".to_string()];
+
+        let out_path = std::env::temp_dir().join("ostabex_test_vis_only_export.csv");
+        let written = app.write_view_to_csv(&view, &out_path).unwrap();
+        assert_eq!(written, 2);
+
+        let content = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Process,Timestamp",
+                "cmd.exe,2026-12-01 10:00:00",
+                "powershell.exe,2026-12-01 10:05:00"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_hide_empty_and_same_value_columns_preserves_grid_and_config() {
+        let mut c_ts = StringColumn::with_capacity("Time", 3, 64);
+        let mut c_host = StringColumn::with_capacity("Computer", 3, 48);
+        let mut c_blank = StringColumn::with_capacity("UnusedPayload", 3, 8);
+        for t in ["10:01", "10:02", "10:03"] {
+            c_ts.push(t);
+            c_host.push("WKSTN-01");
+            c_blank.push_empty();
+        }
+        let cols = vec![
+            "Time".to_string(),
+            "Computer".to_string(),
+            "UnusedPayload".to_string(),
+        ];
+        let table = Arc::new(DataTable::new(vec![c_ts, c_host, c_blank]).unwrap());
+        let view = Arc::new(TableView::full(Arc::clone(&table)));
+
+        let mut app = TimelineApp::default();
+        app.header_signature = persistence::compute_header_signature(&cols);
+        app.raw_df = Some(table);
+        app.all_columns = cols.clone();
+        app.visible_columns = cols;
+        app.frozen_data_cols = 2;
+        app.views[0].view_df = Some(view);
+
+        let mut actions = UiActions::default();
+        let hidden_n = app.hide_empty_or_constant_columns(&mut actions);
+        assert_eq!(hidden_n, 2);
+        assert_eq!(app.visible_columns, vec!["Time".to_string()]);
+        assert_eq!(
+            app.hidden_columns,
+            vec!["Computer".to_string(), "UnusedPayload".to_string()]
+        );
+        assert_eq!(app.frozen_data_cols, 1);
+        // Must NOT overwrite persistent schema layouts in `app_config`
+        assert!(app.app_config.layouts.is_empty());
+
+        // Degenerate case: if all columns are constant/empty, at least 1 column stays visible
+        let mut d1 = StringColumn::with_capacity("OnlyA", 2, 16);
+        let mut d2 = StringColumn::with_capacity("OnlyB", 2, 16);
+        for _ in 0..2 {
+            d1.push("same");
+            d2.push_empty();
+        }
+        let deg_cols = vec!["OnlyA".to_string(), "OnlyB".to_string()];
+        let deg_table = Arc::new(DataTable::new(vec![d1, d2]).unwrap());
+        app.raw_df = Some(Arc::clone(&deg_table));
+        app.all_columns = deg_cols.clone();
+        app.visible_columns = deg_cols;
+        app.hidden_columns.clear();
+        app.views[0].view_df = Some(Arc::new(TableView::full(deg_table)));
+
+        let deg_hidden = app.hide_empty_or_constant_columns(&mut actions);
+        assert_eq!(deg_hidden, 1);
+        assert_eq!(app.visible_columns, vec!["OnlyA".to_string()]);
+        assert_eq!(app.hidden_columns, vec!["OnlyB".to_string()]);
+    }
+
+    #[test]
+    fn test_zero_debounce_disables_live_search_until_enter_and_quantizes_steps() {
+        assert_eq!(quantize_debounce_ms(0), 0);
+        assert_eq!(quantize_debounce_ms(100), 100);
+        assert_eq!(quantize_debounce_ms(249), 200);
+        assert_eq!(quantize_debounce_ms(250), 300);
+        assert_eq!(quantize_debounce_ms(5000), 5000);
+        assert_eq!(quantize_debounce_ms(9500), 5000);
+
+        let mut app = sample_app();
+        let ctx = egui::Context::default();
+        app.global_regex_debounce_ms = 0;
+        app.col_filter_debounce_ms = 0;
+
+        // 1. Typing in Global Regex when delay == 0 must NOT arm timer or recompute until Enter
+        app.view_mut().global_search = "beacon".to_string();
+        app.apply_ui_actions(
+            &ctx,
+            UiActions {
+                schedule_global_regex_debounce: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.pending_debounce_until.is_none());
+        assert!(app.unapplied_filter_edits);
+        assert_eq!(
+            app.view().view_df.as_ref().unwrap().height(),
+            5,
+            "View must remain unfiltered before pressing Enter when global_regex_debounce_ms == 0"
+        );
+
+        // 2. Pressing Enter (`trigger_recompute: true`) runs the search immediately
+        app.apply_ui_actions(
+            &ctx,
+            UiActions {
+                trigger_recompute: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.unapplied_filter_edits);
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 1);
+
+        // 3. Typing in a Column Filter when delay == 0 also waits for Enter
+        app.view_mut().global_search.clear();
+        let cf = app
+            .view_mut()
+            .column_filters
+            .entry("Host".to_string())
+            .or_default();
+        cf.op = FilterOp::Regex;
+        cf.query = "^srv".to_string();
+        app.apply_ui_actions(
+            &ctx,
+            UiActions {
+                schedule_debounced_recompute: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.pending_debounce_until.is_none());
+        assert!(app.unapplied_filter_edits);
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 1); // still previous view
+
+        // Pressing Enter applies the column filter (`srv01` has 2 rows)
+        app.apply_ui_actions(
+            &ctx,
+            UiActions {
+                trigger_recompute: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.unapplied_filter_edits);
+        assert_eq!(app.view().view_df.as_ref().unwrap().height(), 2);
+
+        // 4. `Reset UI` restores default delays (`1000ms` global, `100ms` column)
+        assert!(app.reset_appearance_to_defaults());
+        assert_eq!(
+            app.global_regex_debounce_ms,
+            DEFAULT_GLOBAL_REGEX_DEBOUNCE_MS
+        );
+        assert_eq!(app.col_filter_debounce_ms, DEFAULT_COL_FILTER_DEBOUNCE_MS);
+    }
+
+    #[test]
+    fn test_main_and_settings_toolbar_menus_render_without_panics() {
+        let mut app = sample_app();
+        let ctx = egui::Context::default();
+        app.apply_theme_and_font(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let mut actions = UiActions::default();
+            egui::Panel::top("top_panel").show(ui, |ui| {
+                app.render_top_toolbar(ui, &mut actions);
+                app.render_time_slicer_bar(ui, &mut actions);
+                app.render_group_by_bar(ui, &mut actions);
+            });
+            app.render_main_grid(ui, &ctx.clone(), &mut actions);
+            app.apply_ui_actions(&ctx.clone(), actions);
+        });
+        out.textures_delta.clear();
     }
 }

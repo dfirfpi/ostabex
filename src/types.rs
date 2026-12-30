@@ -12,8 +12,17 @@ pub const FONT_SIZE_OPTIONS: [f32; 7] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.
 pub const MAX_LOG_ENTRIES: usize = 200;
 pub const MAX_TAG_COMMENT_CHARS: usize = 512;
 pub const NUM_VIEWS: usize = 3;
-pub const FILTER_DEBOUNCE_MS: u64 = 120;
-pub const GLOBAL_REGEX_DEBOUNCE_MS: u64 = 1000;
+pub const DEFAULT_COL_FILTER_DEBOUNCE_MS: u64 = 100;
+pub const DEFAULT_GLOBAL_REGEX_DEBOUNCE_MS: u64 = 1000;
+pub const MAX_DEBOUNCE_MS: u64 = 5000;
+pub const DEBOUNCE_STEP_MS: u64 = 100;
+
+/// Clamps a debounce delay to `0..=5000` ms and snaps it to the nearest `100` ms increment (`0` = disabled / press Enter).
+#[inline]
+pub fn quantize_debounce_ms(ms: u64) -> u64 {
+    let clamped = ms.min(MAX_DEBOUNCE_MS);
+    ((clamped + (DEBOUNCE_STEP_MS / 2)) / DEBOUNCE_STEP_MS) * DEBOUNCE_STEP_MS
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum FilterOp {
@@ -121,7 +130,9 @@ pub struct UiActions {
     pub schedule_global_regex_debounce: bool,
     pub tags_mutated: bool,
     pub save_layout: bool,
+    pub save_config: bool,
     pub style_changed: bool,
+    pub hide_empty_or_constant_cols: bool,
     pub col_to_hide: Option<usize>,
     pub col_swap: Option<(usize, usize)>,
     pub col_to_autofit: Option<String>,

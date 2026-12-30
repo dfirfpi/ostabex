@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use types::{APP_NAME, APP_VERSION, DEFAULT_FONT_SIZE};
+use types::{APP_NAME, APP_VERSION};
 
 // ============================================================================
 // STARTUP STAGE TRACKING, CONSOLE ATTACHMENT & CRASH / TRY-CATCH REPORTING
@@ -948,11 +948,7 @@ fn main() -> ExitCode {
             APP_NAME,
             options,
             Box::new(move |cc| {
-                let mut app = TimelineApp {
-                    dark_mode: true,
-                    font_size: DEFAULT_FONT_SIZE,
-                    ..Default::default()
-                };
+                let mut app = TimelineApp::from_disk_config();
                 app.log_info(format!(
                     "Started {} {} ({})",
                     APP_NAME, APP_VERSION, backend_note
